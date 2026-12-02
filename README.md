@@ -125,17 +125,12 @@ cp docker/env/db.env.example docker/env/db.env
 
 `docker/env/backend.env` で、少なくとも次を確認してください。
 
-- `SESSION_SECRET`: 32 bytes以上のランダムな値に変更する
 - `XAI_API_KEY`: xAI Consoleで発行したAPIキー
 - `XAI_API_URL`: xAI Chat Completionsエンドポイント（既定 `https://api.x.ai/v1/chat/completions`）
 - `XAI_MODEL`: 利用するGrokモデル（既定 `grok-4.3`）
 - `AI_OPTIONAL_TIMEOUT_SECONDS`: 日次調整・次セット提案・AI総評を待つ上限秒数（既定15秒）
 
-`SESSION_SECRET` は、例えば次のコマンドで生成できます。
-
-```sh
-openssl rand -base64 48
-```
+ログイン用Cookieの署名鍵は起動時に自動生成されるため、`SESSION_SECRET` の設定は不要です。バックエンドの再起動後は再ログインしてください。ニックネーム・パスワードと保存済みの記録はそのまま使えます。
 
 APIキーが未設定でもサーバーは起動します。AI OFFのまま手動で種目を選べば、月間プランなしで開始・記録・終了できます。既存の月間プランがある場合は、AIを呼ばず基礎メニューで開始することもできます。
 
@@ -246,7 +241,6 @@ cp docker/env/db.env.example docker/env/db.prod.env
 起動前に、コピーしたすべてのファイルを本番環境に合わせて編集してください。特に次の項目は、そのまま使用しないでください。
 
 - `.env.prod` の `NEXT_PUBLIC_API_URL`
-- `backend.prod.env` の `SESSION_SECRET`
 - `backend.prod.env` と `db.prod.env` のDBユーザー・パスワード・DB名
 - `backend.prod.env` の `XAI_API_KEY`、`XAI_API_URL`、`XAI_MODEL`
 - `backend.prod.env` の `FRONTEND_URL`
