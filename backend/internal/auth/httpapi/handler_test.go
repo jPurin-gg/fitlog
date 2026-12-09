@@ -71,40 +71,20 @@ func TestLoginSetsSecureCookieWhenConfigured(t *testing.T) {
 	}
 }
 
-func TestLoginRejectsMalformedBodyAndWrongPassword(t *testing.T) {
-	repository := &authRepository{}
+func TestLoginRejectsMalformedBody(t *testing.T) {
 	now := time.Date(2026, time.August, 1, 12, 0, 0, 0, time.UTC)
 	handler := NewHandler(
-		auth.NewService(repository).WithPasswordHashIterations(1),
+		auth.NewService(&authRepository{}).WithPasswordHashIterations(1),
 		auth.NewTokenSigner([]byte("0123456789abcdef0123456789abcdef"), time.Hour),
 		clock.Fixed{Time: now},
 		"fitlog_session",
 		false,
 		time.Hour,
 	)
-	registerRecorder := httptest.NewRecorder()
-	handler.Login(registerRecorder, httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"nickname":"Mitsuki","password":"password"}`)))
-	if registerRecorder.Code != http.StatusCreated || repository.user.PasswordHash == "" {
-		t.Fatalf("register Login() = %d, stored = %#v", registerRecorder.Code, repository.user)
-	}
-
-	tests := []struct {
-		name   string
-		body   string
-		status int
-		code   string
-	}{
-		{name: "invalid json", body: `{"nickname":"Mitsuki",`, status: http.StatusBadRequest, code: "VALIDATION_ERROR"},
-		{name: "wrong password", body: `{"nickname":"Mitsuki","password":"wrong"}`, status: http.StatusUnauthorized, code: "UNAUTHENTICATED"},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			recorder := httptest.NewRecorder()
-			handler.Login(recorder, httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(test.body)))
-			if recorder.Code != test.status || recorder.Header().Get("Content-Type") != "application/problem+json; charset=utf-8" || !strings.Contains(recorder.Body.String(), `"code":"`+test.code+`"`) || len(recorder.Result().Cookies()) != 0 {
-				t.Fatalf("Login() = %d, %q, %q; Set-Cookie = %q", recorder.Code, recorder.Header().Get("Content-Type"), recorder.Body.String(), recorder.Header().Get("Set-Cookie"))
-			}
-		})
+	recorder := httptest.NewRecorder()
+	handler.Login(recorder, httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"nickname":"Mitsuki",`)))
+	if recorder.Code != http.StatusBadRequest || recorder.Header().Get("Content-Type") != "application/problem+json; charset=utf-8" || !strings.Contains(recorder.Body.String(), `"code":"VALIDATION_ERROR"`) || len(recorder.Result().Cookies()) != 0 {
+		t.Fatalf("Login() = %d, %q, %q", recorder.Code, recorder.Header().Get("Content-Type"), recorder.Body.String())
 	}
 }
 
@@ -227,14 +207,18 @@ type authRepository struct {
 	findErr error
 }
 
-func (r *authRepository) FindByNickname(_ context.Context, nickname string) (auth.StoredUser, error) {
+func (r *authRepository) WithNicknameLock(_ context.Context, _ string, login func(auth.LoginAccounts) error) error {
+	return login(r)
+}
+
+func (r *authRepository) ListByNickname(_ context.Context, nickname string) ([]auth.StoredUser, error) {
 	if r.findErr != nil {
-		return auth.StoredUser{}, r.findErr
+		return nil, r.findErr
 	}
 	if r.user.ID == 0 || r.user.Nickname != nickname {
-		return auth.StoredUser{}, auth.ErrUserNotFound
+		return nil, nil
 	}
-	return r.user, nil
+	return []auth.StoredUser{r.user}, nil
 }
 
 func (r *authRepository) FindByID(_ context.Context, userID int) (auth.User, error) {
