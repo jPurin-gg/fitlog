@@ -7,7 +7,7 @@ import { motion } from "framer-motion";
 import { ExerciseSelectorModal } from "@/features/exercises/components/ExerciseSelectorModal";
 import { useBodyScrollLock } from "@/hooks/useBodyScrollLock";
 import { ApiError, apiErrorMessage, apiFetch } from "@/lib/api";
-import { displayPlanText, formatPlanMonth } from "@/lib/fitlog";
+import { displayPlanText, formatPlanMonth, MAX_TARGET_SETS, MIN_TARGET_SETS } from "@/lib/fitlog";
 import { isFutureDateKey, monthKeyOf, toDateKey } from "@/features/today/date";
 import { useToday } from "@/features/today/useToday";
 import type { CalendarPlan, CalendarPlanExercise, CalendarWorkout, CalendarWorkoutSet, DayRoutine, MonthlyPlan, PlannedWorkoutDay, WorkedOutDay } from "./types";
@@ -767,6 +767,10 @@ export function CalendarPlanEditor({
   };
 
   const save = async () => {
+    if (exercises.some(ex => !Number.isInteger(ex.planned_sets) || ex.planned_sets < MIN_TARGET_SETS || ex.planned_sets > MAX_TARGET_SETS)) {
+      setError("予定のセット数は1〜20の整数で指定してください。");
+      return;
+    }
     setSaving(true);
     setError("");
     try {
@@ -780,7 +784,7 @@ export function CalendarPlanEditor({
           exercises: exercises.map(ex => ({
             exercise_id: ex.exercise_id,
             name: ex.name,
-            planned_sets: Number(ex.planned_sets) || 3,
+            planned_sets: ex.planned_sets,
             target_weight: Number(ex.target_weight) || 0,
             target_reps: Number(ex.target_reps) || 10,
           })),
@@ -903,7 +907,8 @@ export function CalendarPlanEditor({
                           <span className="text-[10px] font-black text-white/40">セット</span>
                           <input
                             type="number"
-                            min="1"
+                            min={MIN_TARGET_SETS}
+                            max={MAX_TARGET_SETS}
                             step="1"
                             value={exercise.planned_sets}
                             onChange={e => updateExercise(index, { planned_sets: Number(e.target.value) })}
