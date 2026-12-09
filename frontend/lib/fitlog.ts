@@ -7,10 +7,6 @@ export function clampSetCount(value: number): number {
   return Math.min(MAX_TARGET_SETS, Math.max(MIN_TARGET_SETS, Math.trunc(value)));
 }
 
-export function formatLocalDate(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-
 export function formatPlanMonth(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
 }

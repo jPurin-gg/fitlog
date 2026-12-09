@@ -15,17 +15,21 @@ import {
   ListChecks,
   Trophy,
   RotateCcw,
-  Home
+  Home,
+  WifiOff
 } from "lucide-react";
 import { AnimatePresence } from "framer-motion";
 import Link from "next/link";
 import { AlternativeCoachModal } from "@/features/exercises/components/AlternativeCoachModal";
 import { ExerciseSelectorModal } from "@/features/exercises/components/ExerciseSelectorModal";
 import { WorkoutSummaryView, type WorkoutSummary } from "./components/WorkoutSummaryView";
+import { useOnlineStatus } from "@/hooks/useOnlineStatus";
 import { ApiError, apiErrorMessage } from "@/lib/api";
-import { clampSetCount, displayPlanText, formatLocalDate, MAX_TARGET_SETS, MIN_TARGET_SETS } from "@/lib/fitlog";
+import { clampSetCount, displayPlanText, MAX_TARGET_SETS, MIN_TARGET_SETS } from "@/lib/fitlog";
+import { getToday } from "@/features/today/api";
 import { initialRecordFlowState, recordFlowReducer } from "./workoutFlow";
-import { finishWorkoutSession, getSetRecommendation, getSummaryComment, getTargetSets, recordWorkoutSet, startWorkoutPlan, updateTargetSets } from "./api";
+import { finishWorkoutSession, getSetRecommendation, getSummaryComment, getTargetSets, getWorkoutDetail, recordWorkoutSet, startWorkoutPlan, updateTargetSets } from "./api";
+import { useSaveAutoRetry } from "./useSaveAutoRetry";
 import type { SetRecommendation, WorkoutPlanSession } from "./types";
 
 type SummaryCommentState = "idle" | "loading" | "ready" | "unavailable";
@@ -37,6 +41,7 @@ function newIdempotencyKey() {
   return `fitlog_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
 }
 
+// 通信失敗・時間切れ・サーバー側の障害では、セットが保存済みか判定できない。
 function isAmbiguousSaveFailure(error: unknown) {
   if (!(error instanceof ApiError)) return true;
   return ![400, 401, 403, 404, 409, 422].includes(error.status);
@@ -44,6 +49,7 @@ function isAmbiguousSaveFailure(error: unknown) {
 
 export default function WorkoutPage() {
   const { enabled: aiEnabled, isEnabled } = useAISettings();
+  const online = useOnlineStatus();
   const [starting, setStarting] = React.useState(false);
   const [finishing, setFinishing] = React.useState(false);
   const [recommendation, setRecommendation] = React.useState<SetRecommendation | null>(null);
@@ -73,6 +79,7 @@ export default function WorkoutPage() {
   const [targetSets, setTargetSets] = React.useState(3);
   const [editingTargetSets, setEditingTargetSets] = React.useState(false);
   const [tempTargetSets, setTempTargetSets] = React.useState(3);
+  const [targetSetsError, setTargetSetsError] = React.useState<string | null>(null);
   const [finishedSummary, setFinishedSummary] = React.useState<WorkoutSummary | null>(null);
   const [finishedWorkoutID, setFinishedWorkoutID] = React.useState<number | null>(null);
   const [recordedSetID, setRecordedSetID] = React.useState<number | null>(null);
@@ -90,6 +97,7 @@ export default function WorkoutPage() {
   const summaryCommentAbortRef = React.useRef<AbortController | null>(null);
   const summaryCommentRequestRef = React.useRef(0);
   const nextSetByExerciseRef = React.useRef<Record<string, number>>({});
+  const savedSetsByExerciseRef = React.useRef<Record<string, number>>({});
   const recordTransitionLocked = saveState === "saving" || saveRetryLocked;
 
   React.useEffect(() => () => {
@@ -106,6 +114,7 @@ export default function WorkoutPage() {
     if (aiEnabled) return;
     recommendationAbortRef.current?.abort();
     recommendationRequestRef.current += 1;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- AI OFFで通信を中断した直後に提案表示をクリアする。
     setRecommendation(null);
     setRecommendationError(null);
     dispatchRecordFlow({ type: "RECOMMENDATION_CANCELED" });
@@ -115,6 +124,7 @@ export default function WorkoutPage() {
     if (aiEnabled) return;
     summaryCommentAbortRef.current?.abort();
     summaryCommentRequestRef.current += 1;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- AI OFFで通信を中断した直後に総評の待機表示を解除する。
     setSummaryCommentState("idle");
     setSummaryCommentError(null);
   }, [aiEnabled]);
@@ -138,9 +148,14 @@ export default function WorkoutPage() {
     const sets = clampSetCount(value);
     setTargetSets(sets);
     setEditingTargetSets(false);
+    setTargetSetsError(null);
     try {
       await updateTargetSets(currentExercise.id, sets);
-    } catch { /* 無視 */ }
+    } catch (e) {
+      // 画面上の目標はそのまま使えるため、記録は止めずに保存できなかったことだけ伝える。
+      console.error(e);
+      setTargetSetsError(`目標セット数を保存できませんでした。今回は${sets}セットのまま記録できますが、次回には引き継がれません。`);
+    }
   };
 
   const resetSetFlow = () => {
@@ -152,6 +167,7 @@ export default function WorkoutPage() {
     setRecommendationError(null);
     setSaveError(null);
     setSaveRetryLocked(false);
+    setTargetSetsError(null);
     setRequestRef.current = null;
     activeSetIDRef.current = null;
     setRecordedSetID(null);
@@ -176,7 +192,7 @@ export default function WorkoutPage() {
     });
   };
 
-  const applyStartedWorkout = (data: WorkoutPlanSession, selected?: { id: string; name: string }) => {
+  const applyStartedWorkout = (data: WorkoutPlanSession, summary: WorkoutSummary, selected?: { id: string; name: string }) => {
     let index = selected ? data.plan.exercises.findIndex(ex => ex.exercise_id === selected.id) : 0;
     if (selected && index < 0) {
       // 記録画面だけに選択種目を追加し、保存済みの日次予定は変更しない。
@@ -190,10 +206,13 @@ export default function WorkoutPage() {
     }
     setWorkoutPlan(data);
     setWorkoutStarted(true);
-    nextSetByExerciseRef.current = {};
-    setStartNotice(isEnabled() && data.ai_status === "fallback"
-      ? "AI調整は利用できませんでしたが、記録できるメニューで開始しました。"
-      : null);
+    nextSetByExerciseRef.current = Object.fromEntries(summary.exercises.map(ex => [ex.exercise_id, (ex.last_set_order ?? ex.sets) + 1]));
+    savedSetsByExerciseRef.current = Object.fromEntries(summary.exercises.map(ex => [ex.exercise_id, ex.sets]));
+    setStartNotice(data.resumed
+      ? "今日のワークアウトを再開しました。保存済みのセットに追記します。"
+      : isEnabled() && data.ai_status === "fallback"
+        ? "AI調整は利用できませんでしたが、記録できるメニューで開始しました。"
+        : null);
     activatePlanExercise(data, index);
   };
 
@@ -218,20 +237,27 @@ export default function WorkoutPage() {
     finishedWorkoutIDRef.current = null;
     setSummaryCommentState("idle");
     setSummaryCommentError(null);
+    let planStarted = false;
     try {
-      const data = await startWorkoutPlan(formatLocalDate(new Date()), {
+      // 開始できるのはサーバー（APP_TIMEZONE）の今日だけなので、日付はサーバーから受け取る。
+      const today = await getToday(controller.signal);
+      if (controller.signal.aborted || startRequestRef.current !== requestID) return;
+      const data = await startWorkoutPlan(today.date, {
         use_ai: exercise ? false : useAI,
         ...(exercise ? { exercise_id: exercise.id } : {}),
       }, controller.signal);
+      planStarted = true;
       if (controller.signal.aborted || startRequestRef.current !== requestID) return;
       if (useAI && !exercise && !isEnabled()) {
         restartWithoutAI();
         return;
       }
-      applyStartedWorkout(data, exercise);
+      const detail = await getWorkoutDetail(String(data.workout_id), controller.signal);
+      if (controller.signal.aborted || startRequestRef.current !== requestID) return;
+      applyStartedWorkout(data, detail.summary, exercise);
     } catch (e) {
       if (controller.signal.aborted || startRequestRef.current !== requestID) return;
-      if (!exercise && e instanceof ApiError && e.status === 404) {
+      if (!planStarted && !exercise && e instanceof ApiError && e.status === 404) {
         setShowManualExerciseSelector(true);
       } else {
         setStartError(apiErrorMessage(e, "ワークアウトを開始できませんでした。"));
@@ -317,6 +343,7 @@ export default function WorkoutPage() {
         nextSetByExerciseRef.current[currentExercise.id] || 1,
         currentSet + 1,
       );
+      savedSetsByExerciseRef.current[currentExercise.id] = (savedSetsByExerciseRef.current[currentExercise.id] || 0) + 1;
       setSaveRetryLocked(false);
       dispatchRecordFlow({ type: "SAVE_SUCCEEDED" });
       void fetchRecommendation(workoutID, recorded.id);
@@ -329,6 +356,14 @@ export default function WorkoutPage() {
       saveInFlightRef.current = false;
     }
   };
+
+  // 保存済みか判定できない間は入力が固定されているため、同じ本文と冪等キーのまま再送される。
+  const saveAutoRetry = useSaveAutoRetry({
+    locked: saveRetryLocked,
+    failed: saveState === "failed",
+    online,
+    retry: () => { void saveCurrentSet(); },
+  });
 
   const retryRecommendation = () => {
     if (!isEnabled()) return;
@@ -377,6 +412,7 @@ export default function WorkoutPage() {
 
   const finishWorkout = async () => {
     if (finishInFlightRef.current || saveInFlightRef.current || saveRetryLocked) return;
+    if (!window.confirm("ワークアウトを終了しますか？保存済みのセットで集計します。")) return;
     finishInFlightRef.current = true;
     setFinishing(true);
     setFinishError(null);
@@ -405,6 +441,7 @@ export default function WorkoutPage() {
       dispatchRecordFlow({ type: "RESET" });
       setCurrentSet(1);
       nextSetByExerciseRef.current = {};
+      savedSetsByExerciseRef.current = {};
       setCurrentExerciseIndex(0);
       setFormData({ weight: '', reps: '', feeling: '' });
       setRequestRef.current = null;
@@ -442,7 +479,7 @@ export default function WorkoutPage() {
 
   if (finishedSummary && !workoutStarted) {
     return (
-      <div className="min-h-screen bg-[#0a0a0a] text-white p-4 md:p-8 relative overflow-hidden">
+      <div className="flex-1 bg-[#0a0a0a] text-white p-4 md:p-8 relative overflow-hidden">
         <div className="fixed top-[-10%] left-[-10%] w-[40%] h-[40%] bg-primary/10 blur-[120px] rounded-full pointer-events-none" />
         <div className="fixed bottom-[-10%] right-[-10%] w-[40%] h-[40%] bg-secondary/10 blur-[120px] rounded-full pointer-events-none" />
 
@@ -500,6 +537,7 @@ export default function WorkoutPage() {
             </div>
           )}
 
+          <p className="mb-3 text-sm text-white/50">同じ日に再開すると、今日の記録に追記します。</p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <button
               onClick={resetFinishedView}
@@ -521,7 +559,7 @@ export default function WorkoutPage() {
 
   if (!workoutStarted) {
     return (
-      <div className="min-h-screen bg-[#0a0a0a] text-white p-4 md:p-8 flex flex-col items-center justify-center relative overflow-hidden">
+      <div className="flex-1 bg-[#0a0a0a] text-white p-4 md:p-8 flex flex-col items-center justify-center relative overflow-hidden">
         <div className="fixed top-[-10%] left-[-10%] w-[40%] h-[40%] bg-primary/10 blur-[120px] rounded-full pointer-events-none" />
         <div className="fixed bottom-[-10%] right-[-10%] w-[40%] h-[40%] bg-secondary/10 blur-[120px] rounded-full pointer-events-none" />
 
@@ -580,7 +618,7 @@ export default function WorkoutPage() {
   }
 
   return (
-    <div className="min-h-screen bg-[#0a0a0a] text-white p-4 md:p-8 relative selection:bg-primary/30">
+    <div className="flex-1 bg-[#0a0a0a] text-white p-4 md:p-8 relative selection:bg-primary/30">
       <div className="fixed top-[-10%] left-[-10%] w-[40%] h-[40%] bg-primary/10 blur-[120px] rounded-full pointer-events-none" />
       <div className="fixed bottom-[-10%] right-[-10%] w-[40%] h-[40%] bg-secondary/10 blur-[120px] rounded-full pointer-events-none" />
 
@@ -593,7 +631,9 @@ export default function WorkoutPage() {
             onReplace={(newExercise: string | { id?: string; name?: string }) => {
               if (recordTransitionLocked || finishing) return;
               const nextExercise = typeof newExercise === "string"
+                // eslint-disable-next-line react-hooks/purity -- 種目の置換イベント時にだけIDを生成し、レンダー中には実行しない。
                 ? { id: `custom_${Date.now()}`, name: newExercise }
+                // eslint-disable-next-line react-hooks/purity -- 種目の置換イベント時にだけIDを生成し、レンダー中には実行しない。
                 : { id: newExercise.id || `custom_${Date.now()}`, name: newExercise.name || currentExercise.name };
               setCurrentExercise({ id: nextExercise.id, name: nextExercise.name });
               setCurrentSet(nextSetByExerciseRef.current[nextExercise.id] || 1);
@@ -637,10 +677,17 @@ export default function WorkoutPage() {
             </div>
         </header>
 
-        {aiEnabled && startNotice && (
+        {startNotice && (
           <div className="mb-5 flex items-start gap-3 rounded-2xl border border-amber-400/25 bg-amber-400/10 p-4 text-sm text-amber-100/80">
             <BrainCircuit className="mt-0.5 h-5 w-5 flex-shrink-0 text-amber-300" />
             <p>{startNotice}</p>
+          </div>
+        )}
+
+        {!online && (
+          <div role="status" className="mb-5 flex items-start gap-3 rounded-2xl border border-amber-400/25 bg-amber-400/10 p-4 text-sm text-amber-100/80">
+            <WifiOff className="mt-0.5 h-5 w-5 flex-shrink-0 text-amber-300" />
+            <p>オフラインです。入力内容はこの画面に残ります。回線が戻ってから保存・終了してください。</p>
           </div>
         )}
 
@@ -648,6 +695,14 @@ export default function WorkoutPage() {
           <div className="mb-5 rounded-2xl border border-red-500/30 bg-red-500/10 p-4">
             <p className="text-sm font-bold text-red-300">ワークアウトを終了できませんでした</p>
             <p className="mt-1 text-xs text-red-200/65">{finishError}</p>
+            <button
+              type="button"
+              onClick={finishWorkout}
+              disabled={finishing || recordTransitionLocked}
+              className="mt-3 flex items-center gap-1 text-xs text-red-300 underline transition-colors hover:text-red-200 disabled:opacity-50"
+            >
+              <RefreshCw className="h-3 w-3" /> もう一度試す
+            </button>
           </div>
         )}
 
@@ -684,7 +739,7 @@ export default function WorkoutPage() {
                 <div
                   key={i}
                   className={`h-1.5 w-5 rounded-full transition-colors ${
-                    i < currentSet - 1 + (saveState === "saved" ? 1 : 0) ? 'bg-primary' : 'bg-white/10'
+                    i < (savedSetsByExerciseRef.current[currentExercise.id] || 0) ? 'bg-primary' : 'bg-white/10'
                   }`}
                 />
               ))}
@@ -705,6 +760,9 @@ export default function WorkoutPage() {
               >
                 目標セット数を変更
               </button>
+            )}
+            {targetSetsError && (
+              <p role="alert" className="mt-1 max-w-[18rem] text-right text-[10px] text-red-300">{targetSetsError}</p>
             )}
           </div>
 
@@ -813,6 +871,17 @@ export default function WorkoutPage() {
                         ? "保存済みか判定できないため入力と移動を固定し、同じ識別子で安全に再送します。"
                         : "入力内容を確認してから、もう一度保存してください。"}
                     </p>
+                    {saveAutoRetry.status !== "idle" && (
+                      <p className="mt-1 text-[11px] font-bold text-red-200/70">
+                        {saveAutoRetry.status === "offline"
+                          ? "オフラインです。回線が戻ると自動で再送します。"
+                          : saveAutoRetry.status === "exhausted"
+                            ? "自動での再送を止めました。通信環境を確認して「セットの保存を再試行」を押してください。"
+                            : saveAutoRetry.delayMs >= 1_000
+                              ? `約${Math.round(saveAutoRetry.delayMs / 1_000)}秒後に自動で再送します。`
+                              : "まもなく自動で再送します。"}
+                      </p>
+                    )}
                   </div>
                 </div>
               )}
