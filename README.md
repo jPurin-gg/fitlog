@@ -84,7 +84,7 @@ AI利用は初期OFFです。開始画面の「自分で種目を選んで始め
 ├── docker/                             # Dockerfileと環境変数の例
 ├── compose.yaml                        # 開発環境
 ├── compose.prod.yml                    # 本番向け構成
-├── compose.test.yml                    # 並行性を確認する一時PostgreSQL環境
+├── compose.test.yml                    # 一時PostgreSQLでの統合テストとスモークE2E
 └── docs.md                             # API・バックエンド技術仕様
 ```
 
@@ -127,17 +127,12 @@ cp docker/env/db.env.example docker/env/db.env
 
 `docker/env/backend.env` で、少なくとも次を確認してください。
 
-- `SESSION_SECRET`: 32 bytes以上のランダムな値に変更する
 - `XAI_API_KEY`: xAI Consoleで発行したAPIキー
 - `XAI_API_URL`: xAI Chat Completionsエンドポイント（既定 `https://api.x.ai/v1/chat/completions`）
 - `XAI_MODEL`: 利用するGrokモデル（既定 `grok-4.3`）
 - `AI_OPTIONAL_TIMEOUT_SECONDS`: 日次調整・次セット提案・AI総評を待つ上限秒数（既定15秒）
 
-`SESSION_SECRET` は、例えば次のコマンドで生成できます。
-
-```sh
-openssl rand -base64 48
-```
+ログイン用Cookieの署名鍵は起動時に自動生成されるため、`SESSION_SECRET` の設定は不要です。バックエンドの再起動後は再ログインしてください。ニックネーム・パスワードと保存済みの記録はそのまま使えます。
 
 APIキーが未設定でもサーバーは起動します。AI OFFのまま手動で種目を選べば、月間プランなしで開始・記録・終了できます。既存の月間プランがある場合は、AIを呼ばず基礎メニューで開始することもできます。
 
@@ -222,7 +217,31 @@ docker compose -f compose.test.yml down
 
 Goをホストで実行する場合は、`docker compose -f compose.test.yml up -d --wait db` の後、`backend` で `go test -race -tags=integration -count=1 ./internal/app ./internal/workout/postgres` を実行できます。既定では `127.0.0.1:55432` の検証DBを使い、テストごとに作成したスキーマだけを後片付けします。
 
-ブラウザE2EはバックエンドAPIをモックし、AI OFFでの手動開始・複数セット・種目変更・終了、AI ONでの障害時の継続、月間案内の非表示・再訪・手動表示を確認します。初回だけChromiumを準備してください。既にインストール済みのChromeを使う場合は `PLAYWRIGHT_CHANNEL=chrome` を指定できます。
+### スモークE2E（実API）
+
+APIをモックしないブラウザのスモークE2Eも、開発DBと分離した一時DBで実行します。本番と同じDockerfileでビルドしたバックエンドと、本番ビルドのNext.jsを起動し、ブラウザからNext.jsの `/api` 中継とCookie認証を通して次の4本を確認します。
+
+- 新規登録 → 種目を選んで手動開始 → セット保存 → 終了 → 履歴とカレンダーに反映
+- ログアウト → 誤ったパスワードの拒否 → 同じユーザーで再ログイン
+- 無効なセッションで401になったときのログイン画面への切り替えと、再ログイン後の復帰
+- カレンダーから過去日の記録を作成・編集
+
+AIの通信先はテスト用のスタブ（`ai-stub`）に固定し、外部のAIは使いません。スモークはAI OFFで通る経路だけを使い、スタブが一度も呼ばれないことも確認します。Docker以外の準備（Node.js、ブラウザ、APIキー）は不要です。
+
+```sh
+docker compose -f compose.test.yml run --rm --build e2e-smoke
+docker compose -f compose.test.yml --profile e2e down
+```
+
+1行目だけで、イメージのビルド、一時DB・バックエンド・AIスタブの起動、テストの実行までを行い、テストの成否を終了コードで返します。2行目で起動したコンテナを停止・削除します。HTMLレポートと、失敗したテストのtrace・スクリーンショットは `frontend/smoke-results/` に出力されます（コンテナのrootユーザーで作成されます）。レポートは `frontend` で `npx playwright show-report smoke-results/report` を実行すると確認できます。
+
+GitHub Actionsでは `.github/workflows/e2e-smoke.yml` が、mainへのpushと手動実行（Actions → E2E smoke → Run workflow）で同じスモークを実行します。失敗時はサービスのログを表示し、`frontend/smoke-results/` をArtifactsに保存します（保持7日）。
+
+テストは `frontend/e2e-smoke/`、設定は `frontend/playwright.smoke.config.ts` にあります。起動済みの環境に向けて実行する場合は、`frontend` で `SMOKE_BASE_URL=http://localhost:3000 npm run test:e2e:smoke` を使えます。このときはホストにChromiumが必要で、バックエンドの `FRONTEND_URL` を `SMOKE_BASE_URL` と同じオリジンにします。AIスタブの呼び出し確認は行わず、テスト用のユーザーはそのDBに残ります。
+
+### ブラウザE2E（APIモック）
+
+`npm run test:e2e` のブラウザE2EはバックエンドAPIをモックし、AI OFFでの手動開始・複数セット・種目変更・終了、AI ONでの障害時の継続、月間案内の非表示・再訪・手動表示を確認します。初回だけChromiumを準備してください。既にインストール済みのChromeを使う場合は `PLAYWRIGHT_CHANNEL=chrome` を指定できます。
 
 ```sh
 cd frontend
@@ -233,6 +252,50 @@ npm run test:e2e
 # 起動ポートと並列数を指定する例:
 # E2E_PORT=3002 PLAYWRIGHT_CHANNEL=chrome npm run test:e2e -- --workers=1
 ```
+
+## CI（GitHub Actions）
+
+`.github/workflows/ci.yml` は、全baseブランチのPR作成・追加コミット・再オープン・編集（base変更を含む）、mainへのpush、手動実行で動きます。PRではcheckout既定のマージ結果を検証します。作業ブランチへのpushだけでは実行しません。同じPRの古い実行だけをキャンセルし、main pushと手動実行は実行IDごとに分離します。
+
+Ubuntu 24.04で次の4ジョブを並列実行し、`ci-required` に集約します。Node.jsはDockerと同じ22系（22.14以上）、Goは `backend/go.mod` のバージョンを使います。npmは `frontend/package-lock.json`、Goは `backend/go.sum` に対応するキャッシュを利用します。
+
+| ジョブ | 検証コマンド | 上限 |
+| --- | --- | --- |
+| `frontend` | `npm ci` → `npm run lint` → `npx tsc --noEmit` → `npm test` → `npm run build` | 15分 |
+| `backend` | `go test -race ./...` → `go vet ./...` | 15分 |
+| `db-integration` | `go test -race -tags=integration -count=1 -json ./internal/app ./internal/workout/postgres` → 結果検査 | 20分 |
+| `e2e` | `npm ci` → `npx playwright install --with-deps chromium` → `npm run test:e2e -- --workers=1 --reporter=list,html` | 25分 |
+
+各コマンドは対応する `frontend` / `backend` ディレクトリで実行します。DB統合テストはPostgreSQL 16の一時service containerに、明示した `FITLOG_TEST_DATABASE_DSN` で接続します。接続情報はCI専用のダミー値です。JSON結果からskip・失敗・未完了のスイートを拒否し、両スイートの代表的な統合テストが通ったことも確認します。代表テストを改名する際は `.github/scripts/check_integration_tests.py` の `REQUIRED_TESTS` も更新してください。実行するテスト件数は固定しません。
+
+E2Eは既存のNext.js devサーバーとAPIモックを使います。`CI=true`、worker 1、retry 2回、全体20分、サーバー起動120秒で実行し、専用Chromiumを導入するため `PLAYWRIGHT_CHANNEL` は指定しません。再試行1回目にtraceを記録します。通常のCIは `contents: read` 権限と合成データだけで実行でき、外部AIや本番シークレットは不要です。
+
+### 失敗の調査
+
+PRのChecks、またはActions → CIから失敗したジョブとステップのログを確認します。DBが接続できない場合はserviceのhealthcheckとDSN、型検査・ビルドの場合は新規checkoutでの再現を確認してください。集約が失敗した場合は依存4ジョブの結果を確認します。failure・cancelled・skippedはすべて不合格です。
+
+E2E失敗時はActionsの実行画面のArtifactsから `playwright-failure-<run_id>-<run_attempt>` を取得できます（保持7日）。ZIPを展開し、frontendで次のように開きます。
+
+```sh
+npx playwright show-report /path/to/artifact/playwright-report
+npx playwright show-trace /path/to/artifact/test-results/<test>-retry1/trace.zip
+```
+
+HTMLレポートから失敗内容と添付traceを確認できます。ブラウザ導入などテスト前の失敗ではレポートが生成されない場合があり、その場合はジョブログを使います。CI中のHTML自動起動は無効です。
+
+CIの結果判定自体は、リポジトリルートで `python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'` により検証できます。各ジョブのfailure・cancelled・skipped、DBテストのskip・結果欠落を拒否することを確認します。
+
+### 初期導入と必須チェック
+
+CIファイルの追加だけではマージを制限しません。次の順で導入し、設定と実測結果を [issue #37](https://github.com/jPurin-gg/fitlog/issues/37) に記録します。ワークフロー実装の検証とGitHub側の設定完了は分けて扱います。
+
+1. CI追加PRで全ジョブの成功を確認します。PRの更新・再オープン、main以外のbase、baseをmainへ変更した後のマージSHA、同じPRの古い実行のキャンセルも確認します。
+2. mainへのマージ後、main pushでの実行とActions → CI → Run workflowでの手動実行を確認します。連続するmain pushが互いをキャンセルしないことも確認します。手動実行はデフォルトブランチへの導入後に利用でき、ルールセットのPR必須チェックの代用にはしません。
+3. 管理者がSettings → Branchesでmainを対象にブランチ保護を作成します。Require a pull request before merging、Require status checks to pass before mergingを有効にし、チェック `ci-required`（GitHub Actions）を選択します。Do not allow bypassing the above settingsも有効にし、管理者も通常のPRとCIを通します。直近7日以内に成功したチェックを候補に表示させてから設定します。
+4. main向けの失敗する検証用PRで `ci-required` が失敗し、マージがブロックされることを確認します。管理者バイパスを利用せず、失敗コミットはmainへマージしません。E2Eも意図的に失敗させ、ダウンロードしたHTMLと再試行traceを確認します。
+5. 設定方式・対象main・設定者・設定日時・`ci-required`・管理者/バイパスの扱い、および検証PRとActions実行URLをissueに残します。権限やプランで必須化できない場合は制約と代替のレビュー運用を記録し、「マージを止める」条件は未達として残します。
+
+`ci-required` は他のワークフローと重複させない固定名です。改名時は新旧両チェックを一時的に出し、新名の成功後にmainの保護設定へ追加し、旧名を必須チェックから外してから旧ジョブを削除します。必須チェックを存在しない名前にしないでください。Merge queueを導入する場合は先に `merge_group` イベントへ対応し、必須チェックを再検証します。
 
 ## 本番環境
 
@@ -248,7 +311,6 @@ cp docker/env/db.env.example docker/env/db.prod.env
 起動前に、コピーしたすべてのファイルを本番環境に合わせて編集してください。特に次の項目は、そのまま使用しないでください。
 
 - `.env.prod` の `NEXT_PUBLIC_API_URL`
-- `backend.prod.env` の `SESSION_SECRET`
 - `backend.prod.env` と `db.prod.env` のDBユーザー・パスワード・DB名
 - `backend.prod.env` の `XAI_API_KEY`、`XAI_API_URL`、`XAI_MODEL`
 - `backend.prod.env` の `FRONTEND_URL`
