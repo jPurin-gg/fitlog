@@ -19,6 +19,158 @@ import (
 	"github.com/jPurin-gg/myfitlog-backend/internal/requestctx"
 )
 
+func TestSaveMonthlyPreservesWeekdayRoutinePairs(t *testing.T) {
+	legs := DayRoutine{DayName: "脚の日", Target: "脚", ExampleExercises: []string{"スクワット"}, ExerciseIDs: []string{"squat"}}
+	chest := DayRoutine{DayName: "胸の日", Target: "胸", ExampleExercises: []string{"ベンチプレス"}, ExerciseIDs: []string{"bench"}}
+	fullBody := DayRoutine{DayName: "全身の日", Target: "全身", ExampleExercises: []string{"スクワット", "ベンチプレス"}, ExerciseIDs: []string{"squat", "bench"}}
+	tests := []struct {
+		name         string
+		days         []int
+		routines     []DayRoutine
+		wantDays     []int
+		wantRoutines []DayRoutine
+	}{
+		{name: "unsorted weekdays", days: []int{5, 1}, routines: []DayRoutine{legs, chest}, wantDays: []int{1, 5}, wantRoutines: []DayRoutine{chest, legs}},
+		{name: "already sorted weekdays", days: []int{1, 5}, routines: []DayRoutine{chest, legs}, wantDays: []int{1, 5}, wantRoutines: []DayRoutine{chest, legs}},
+		{name: "Sunday sorts before Monday", days: []int{5, 0, 1}, routines: []DayRoutine{legs, fullBody, chest}, wantDays: []int{0, 1, 5}, wantRoutines: []DayRoutine{fullBody, chest, legs}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Date(2026, 8, 24, 10, 0, 0, 0, time.UTC)
+			repository := &monthlyRoutineRepository{newStartDailyRepository(now)}
+			service := NewService(repository, nil, nil, nil, clock.Fixed{Time: now}, time.Second)
+			input := MonthlyPlanInput{PlanName: "週のプラン", RecommendedDays: test.days, WeeklyRoutine: test.routines}
+			before, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			result, err := service.SaveMonthly(context.Background(), 1, "2026-08", input)
+			if err != nil {
+				t.Fatalf("SaveMonthly() error = %v", err)
+			}
+			after, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Fatalf("SaveMonthly() changed input: before = %s; after = %s", before, after)
+			}
+			assertMonthlyWeekdayRoutines(t, service, repository, result, test.wantDays, test.wantRoutines)
+		})
+	}
+}
+
+func TestSaveMonthlyRejectsAmbiguousWeekdays(t *testing.T) {
+	routine := DayRoutine{DayName: "胸の日", Target: "胸", ExampleExercises: []string{"ベンチプレス"}, ExerciseIDs: []string{"bench"}}
+	tests := []struct {
+		name         string
+		days         []int
+		routineCount int
+	}{
+		{name: "duplicate weekday", days: []int{1, 1}, routineCount: 2},
+		{name: "duplicate weekday with fewer routines", days: []int{1, 1}, routineCount: 1},
+		{name: "negative weekday", days: []int{-1}, routineCount: 1},
+		{name: "weekday above six", days: []int{7}, routineCount: 1},
+		{name: "invalid weekday with fewer routines", days: []int{7, 1}, routineCount: 1},
+		{name: "more weekdays than routines", days: []int{1, 5}, routineCount: 1},
+		{name: "more routines than weekdays", days: []int{1}, routineCount: 2},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Date(2026, 8, 24, 10, 0, 0, 0, time.UTC)
+			repository := newStartDailyRepository(now)
+			service := NewService(repository, nil, nil, nil, clock.Fixed{Time: now}, time.Second)
+			routines := make([]DayRoutine, test.routineCount)
+			for index := range routines {
+				routines[index] = routine
+			}
+			_, err := service.SaveMonthly(context.Background(), 1, "2026-08", MonthlyPlanInput{PlanName: "週のプラン", RecommendedDays: test.days, WeeklyRoutine: routines})
+			if err == nil || apperr.As(err).Status != 400 || apperr.As(err).Code != apperr.CodeValidation {
+				t.Fatalf("SaveMonthly() error = %#v, want validation error", err)
+			}
+			if repository.saveMonthlyCalls != 0 {
+				t.Fatalf("SaveMonthly() stored invalid input %d times", repository.saveMonthlyCalls)
+			}
+		})
+	}
+}
+
+func TestGenerateMonthlyPreservesWeekdayRoutinePairs(t *testing.T) {
+	legs := DayRoutine{DayName: "脚の日", Target: "脚", ExampleExercises: []string{"スクワット"}, ExerciseIDs: []string{"squat"}}
+	chest := DayRoutine{DayName: "胸の日", Target: "胸", ExampleExercises: []string{"ベンチプレス"}, ExerciseIDs: []string{"bench"}}
+	encoded, err := json.Marshal(MonthlyPlan{
+		PlanName: "週のプラン", Description: "説明", Rationale: "理由",
+		RecommendedDays: []int{5, 1}, WeeklyRoutine: []DayRoutine{legs, chest},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 8, 24, 10, 0, 0, 0, time.UTC)
+	repository := &monthlyRoutineRepository{newStartDailyRepository(now)}
+	repository.candidates = []Candidate{
+		{ID: "bench", Name: "ベンチプレス", PrimaryMuscles: []string{"胸"}},
+		{ID: "squat", Name: "スクワット", PrimaryMuscles: []string{"脚"}},
+	}
+	aiClient := &stubPlanningAI{complete: func(context.Context, ai.Request) (string, error) { return string(encoded), nil }}
+	service := NewService(repository, stubPlanningPreferences{}, aiClient, stubPlanningPrompts{}, clock.Fixed{Time: now}, time.Second)
+
+	result, err := service.GenerateMonthly(context.Background(), 1, "2026-08", GenerateMonthlyInput{Frequency: "週2回"})
+	if err != nil {
+		t.Fatalf("GenerateMonthly() error = %v", err)
+	}
+	assertMonthlyWeekdayRoutines(t, service, repository, result, []int{1, 5}, []DayRoutine{chest, legs})
+}
+
+type monthlyRoutineRepository struct{ *startDailyRepository }
+
+func (r *monthlyRoutineRepository) Monthly(context.Context, int, string) (MonthlyPlan, error) {
+	return r.savedMonthly, nil
+}
+
+func (*monthlyRoutineRepository) ResolveExercise(_ context.Context, _ int, exerciseID, _ string) (ExerciseStats, string, error) {
+	names := map[string]string{"bench": "ベンチプレス", "squat": "スクワット"}
+	name, exists := names[exerciseID]
+	if !exists {
+		return ExerciseStats{}, "", ErrExerciseNotFound
+	}
+	return ExerciseStats{Name: name, TargetSets: 3, TargetWeight: 40, TargetReps: 10}, exerciseID, nil
+}
+
+func assertMonthlyWeekdayRoutines(t *testing.T, service *Service, repository *monthlyRoutineRepository, result MonthlyPlan, wantDays []int, wantRoutines []DayRoutine) {
+	t.Helper()
+	if repository.saveMonthlyCalls != 1 {
+		t.Fatalf("SaveMonthly() calls = %d, want 1", repository.saveMonthlyCalls)
+	}
+	monthly, err := service.Monthly(context.Background(), 1, "2026-08")
+	if err != nil {
+		t.Fatalf("Monthly() error = %v", err)
+	}
+	for name, plan := range map[string]MonthlyPlan{"returned": result, "stored": repository.savedMonthly, "reloaded": monthly} {
+		if !slices.Equal(plan.RecommendedDays, wantDays) || !reflect.DeepEqual(plan.WeeklyRoutine, wantRoutines) {
+			t.Errorf("%s monthly schedule = %v, %#v; want %v, %#v", name, plan.RecommendedDays, plan.WeeklyRoutine, wantDays, wantRoutines)
+		}
+	}
+	dates := map[int]string{0: "2026-08-23", 1: "2026-08-24", 5: "2026-08-28"}
+	for index, weekday := range wantDays {
+		daily, err := service.Daily(context.Background(), 1, dates[weekday])
+		if err != nil {
+			t.Fatalf("Daily(%s) error = %v", dates[weekday], err)
+		}
+		want := wantRoutines[index]
+		if daily.Status != "draft" || daily.Plan.Target != want.Target || daily.Plan.WorkoutTitle != want.Target {
+			t.Errorf("Daily(%s) = %#v, want draft for %q", dates[weekday], daily, want.Target)
+		}
+		ids := make([]string, len(daily.Plan.Exercises))
+		for index, exercise := range daily.Plan.Exercises {
+			ids[index] = exercise.ExerciseID
+		}
+		if !slices.Equal(ids, want.ExerciseIDs) {
+			t.Errorf("Daily(%s) exercise IDs = %v, want %v", dates[weekday], ids, want.ExerciseIDs)
+		}
+	}
+}
+
 func TestGenerateMonthlyLogsFinalFeatureOutcome(t *testing.T) {
 	validPlan := MonthlyPlan{
 		PlanName:        "週1回プラン",
@@ -372,26 +524,30 @@ func TestDailyAndSaveDailyMarkAINotRequested(t *testing.T) {
 }
 
 type startDailyRepository struct {
-	monthlyErr       error
-	monthlyCalls     int
-	resolveErr       error
-	createdByOther   bool
-	now              time.Time
-	dailyResult      PlanSession
-	dailyErr         error
-	candidates       []Candidate
-	saveMonthlyErr   error
-	savedMonthly     MonthlyPlan
-	saveMonthlyCalls int
-	savedPlan        WorkoutPlan
-	saveCalls        int
-	saveContextErr   error
-	attachResult     PlanSession
-	monthlyResult    *MonthlyPlan
-	dailyDates       []time.Time
-	workoutResult    TodayWorkout
-	workoutErr       error
-	workoutDates     []time.Time
+	monthlyErr        error
+	monthlyCalls      int
+	resolveErr        error
+	createdByOther    bool
+	now               time.Time
+	dailyResult       PlanSession
+	dailyErr          error
+	candidates        []Candidate
+	saveMonthlyErr    error
+	savedMonthly      MonthlyPlan
+	saveMonthlyCalls  int
+	savedPlan         WorkoutPlan
+	saveCalls         int
+	saveContextErr    error
+	attachResult      PlanSession
+	resumed           bool
+	resumeErr         error
+	resumeCalls       int
+	activeAfterResume bool
+	monthlyResult     *MonthlyPlan
+	dailyDates        []time.Time
+	workoutResult     TodayWorkout
+	workoutErr        error
+	workoutDates      []time.Time
 }
 
 func newStartDailyRepository(now time.Time) *startDailyRepository {
@@ -470,6 +626,105 @@ func (r *startDailyRepository) CreateDailyIfMissing(ctx context.Context, userID 
 	}
 	_, err := r.SaveDaily(ctx, userID, date, plan)
 	return err == nil, err
+}
+
+func (r *startDailyRepository) ResumeDaily(context.Context, int, time.Time) (bool, error) {
+	r.resumeCalls++
+	if r.activeAfterResume {
+		r.dailyErr = nil
+	}
+	return r.resumed, r.resumeErr
+}
+
+func TestStartDailyReusesPlanResumedByConcurrentStart(t *testing.T) {
+	now := time.Date(2026, 8, 24, 10, 0, 0, 0, time.UTC)
+	repository := newStartDailyRepository(now)
+	repository.activeAfterResume = true
+	repository.monthlyErr = ErrNotFound
+	repository.attachResult = PlanSession{ID: 7, WorkoutID: 9, Status: "active", Plan: repository.basePlan()}
+	service := NewService(repository, nil, nil, nil, clock.Fixed{Time: now}, time.Second)
+
+	result, err := service.StartDaily(context.Background(), 1, now.Format("2006-01-02"), StartDailyInput{})
+	if err != nil || result.WorkoutID != 9 || result.AIStatus != AIStatusNotRequested {
+		t.Fatalf("StartDaily() = %#v, %v", result, err)
+	}
+	if repository.saveCalls != 0 || repository.monthlyCalls != 0 || repository.resumeCalls != 1 {
+		t.Fatalf("SaveDaily calls=%d Monthly calls=%d ResumeDaily calls=%d", repository.saveCalls, repository.monthlyCalls, repository.resumeCalls)
+	}
+}
+
+func TestStartDailyResumesPlanFinishedEarlierToday(t *testing.T) {
+	now := time.Date(2026, 8, 24, 10, 0, 0, 0, time.UTC)
+	exerciseID := "bench"
+	for name, input := range map[string]StartDailyInput{"monthly": {}, "manual": {ExerciseID: &exerciseID}} {
+		t.Run(name, func(t *testing.T) {
+			repository := newStartDailyRepository(now)
+			repository.resumed = true
+			finished := PlanSession{ID: 7, WorkoutID: 9, PlanDate: now.Format("2006-01-02"), Status: "active", Plan: repository.basePlan()}
+			repository.attachResult = finished
+			aiClient := &stubPlanningAI{complete: func(context.Context, ai.Request) (string, error) {
+				t.Fatal("a resumed plan must not be refined again")
+				return "", nil
+			}}
+			service := NewService(repository, nil, aiClient, stubPlanningPrompts{}, clock.Fixed{Time: now}, time.Second)
+
+			result, err := service.StartDaily(context.Background(), 1, now.Format("2006-01-02"), input)
+			if err != nil || !result.Resumed || result.WorkoutID != 9 || result.AIStatus != AIStatusNotRequested || !reflect.DeepEqual(result.Plan, finished.Plan) {
+				t.Fatalf("StartDaily() = %#v, %v", result, err)
+			}
+			if repository.resumeCalls != 1 || repository.saveCalls != 0 || repository.monthlyCalls != 0 || aiClient.calls != 0 {
+				t.Fatalf("ResumeDaily() calls = %d; SaveDaily() calls = %d; Monthly() calls = %d; AI calls = %d", repository.resumeCalls, repository.saveCalls, repository.monthlyCalls, aiClient.calls)
+			}
+		})
+	}
+}
+
+func TestStartDailyCreatesPlanWhenNothingWasFinishedToday(t *testing.T) {
+	now := time.Date(2026, 8, 24, 10, 0, 0, 0, time.UTC)
+	repository := newStartDailyRepository(now)
+	service := NewService(repository, nil, nil, nil, clock.Fixed{Time: now}, time.Second)
+	enabled := false
+
+	result, err := service.StartDaily(context.Background(), 1, now.Format("2006-01-02"), StartDailyInput{UseAI: &enabled})
+	if err != nil || result.Resumed || result.WorkoutID == 0 {
+		t.Fatalf("StartDaily() = %#v, %v", result, err)
+	}
+	if repository.resumeCalls != 1 || repository.saveCalls != 1 {
+		t.Fatalf("ResumeDaily() calls = %d; SaveDaily() calls = %d", repository.resumeCalls, repository.saveCalls)
+	}
+}
+
+func TestStartDailyDoesNotResumeWhilePlanIsActive(t *testing.T) {
+	now := time.Date(2026, 8, 24, 10, 0, 0, 0, time.UTC)
+	repository := newStartDailyRepository(now)
+	repository.dailyErr = nil
+	repository.resumed = true
+	repository.attachResult = PlanSession{ID: 7, WorkoutID: 9, Plan: repository.basePlan()}
+	service := NewService(repository, nil, nil, nil, clock.Fixed{Time: now}, time.Second)
+
+	result, err := service.StartDaily(context.Background(), 1, now.Format("2006-01-02"), StartDailyInput{})
+	if err != nil || result.Resumed || result.WorkoutID != 9 {
+		t.Fatalf("StartDaily() = %#v, %v", result, err)
+	}
+	if repository.resumeCalls != 0 || repository.saveCalls != 0 {
+		t.Fatalf("ResumeDaily() calls = %d; SaveDaily() calls = %d", repository.resumeCalls, repository.saveCalls)
+	}
+}
+
+func TestStartDailyDoesNotCreatePlanWhenResumeFails(t *testing.T) {
+	now := time.Date(2026, 8, 24, 10, 0, 0, 0, time.UTC)
+	repository := newStartDailyRepository(now)
+	repository.resumeErr = errors.New("database unavailable")
+	service := NewService(repository, nil, nil, nil, clock.Fixed{Time: now}, time.Second)
+	enabled := false
+
+	_, err := service.StartDaily(context.Background(), 1, now.Format("2006-01-02"), StartDailyInput{UseAI: &enabled})
+	if err == nil || apperr.As(err).Status != 500 {
+		t.Fatalf("StartDaily() error = %v, want an internal error", err)
+	}
+	if repository.saveCalls != 0 {
+		t.Fatalf("SaveDaily() calls = %d after a failed resume", repository.saveCalls)
+	}
 }
 
 func TestStartDailyPreservesPlanCommittedWhileAIWasRunning(t *testing.T) {

@@ -100,6 +100,7 @@ type PlanSession struct {
 	PlanDate  string      `json:"plan_date"`
 	Status    string      `json:"status"`
 	AIStatus  string      `json:"ai_status"`
+	Resumed   bool        `json:"resumed,omitempty"`
 	Plan      WorkoutPlan `json:"plan"`
 }
 
@@ -140,6 +141,7 @@ type Repository interface {
 	Daily(ctx context.Context, userID int, date time.Time) (PlanSession, error)
 	SaveDaily(ctx context.Context, userID int, date time.Time, plan WorkoutPlan) (PlanSession, error)
 	CreateDailyIfMissing(ctx context.Context, userID int, date time.Time, plan WorkoutPlan) (bool, error)
+	ResumeDaily(ctx context.Context, userID int, date time.Time) (bool, error)
 	AttachWorkout(ctx context.Context, userID int, date time.Time) (PlanSession, error)
 	ResolveExercise(ctx context.Context, userID int, exerciseID, name string) (ExerciseStats, string, error)
 	// WorkoutOn returns the workout started in [date, date+1 day), preferring an
@@ -203,13 +205,14 @@ func (s *Service) SaveMonthly(ctx context.Context, userID int, month string, inp
 	if err := ValidateMonth(month); err != nil {
 		return MonthlyPlan{}, err
 	}
-	plan := MonthlyPlan{PlanMonth: month, PlanName: strings.TrimSpace(input.PlanName), Frequency: strings.TrimSpace(input.Frequency), Description: strings.TrimSpace(input.Description), Rationale: strings.TrimSpace(input.Rationale), RestDays: NormalizeWeekdays(input.RestDays), RecommendedDays: NormalizeWeekdays(input.RecommendedDays), WeeklyRoutine: input.WeeklyRoutine}
+	plan := MonthlyPlan{PlanMonth: month, PlanName: strings.TrimSpace(input.PlanName), Frequency: strings.TrimSpace(input.Frequency), Description: strings.TrimSpace(input.Description), Rationale: strings.TrimSpace(input.Rationale), RestDays: NormalizeWeekdays(input.RestDays), RecommendedDays: input.RecommendedDays, WeeklyRoutine: input.WeeklyRoutine}
 	if plan.PlanName == "" || len(plan.WeeklyRoutine) == 0 {
 		return MonthlyPlan{}, apperr.Validation("月間プラン名とルーティンが必要です。", nil)
 	}
 	if err := validateSavedPlan(plan); err != nil {
 		return MonthlyPlan{}, err
 	}
+	normalizeMonthlySchedule(&plan)
 	saved, err := s.repository.SaveMonthly(ctx, userID, month, plan)
 	if err != nil {
 		return MonthlyPlan{}, apperr.Internal(err)
@@ -271,6 +274,7 @@ func (s *Service) GenerateMonthly(ctx context.Context, userID int, month string,
 		ai.LogFeatureOutcome(ctx, s.logger, ai.TaskMonthlyPlan, "invalid_output", aiStarted)
 		return MonthlyPlan{}, apperr.New(502, apperr.CodeAIUnavailable, "AIの月間プランが不完全です。")
 	}
+	normalizeMonthlySchedule(&plan)
 	saved, err := s.repository.SaveMonthly(ctx, userID, month, plan)
 	if err != nil {
 		ai.LogFeatureOutcome(ctx, s.logger, ai.TaskMonthlyPlan, "storage_error", aiStarted)
@@ -337,7 +341,17 @@ func (s *Service) StartDaily(ctx context.Context, userID int, dateText string, i
 		}
 		manual = &plan
 	}
-	if _, err := s.repository.Daily(ctx, userID, date); errors.Is(err, ErrNotFound) {
+	resumed := false
+	_, err = s.repository.Daily(ctx, userID, date)
+	if errors.Is(err, ErrNotFound) {
+		// A plan finished earlier today is reopened together with its workout, so a
+		// same-day restart appends to that record instead of creating a second one.
+		if resumed, err = s.repository.ResumeDaily(ctx, userID, date); err == nil && !resumed {
+			// A concurrent start may have reopened or created the active plan.
+			_, err = s.repository.Daily(ctx, userID, date)
+		}
+	}
+	if errors.Is(err, ErrNotFound) {
 		var base WorkoutPlan
 		if manual != nil {
 			base = *manual
@@ -379,6 +393,7 @@ func (s *Service) StartDaily(ctx context.Context, userID int, dateText string, i
 		return PlanSession{}, apperr.Internal(err)
 	}
 	session.AIStatus = aiStatus
+	session.Resumed = resumed
 	return session, nil
 }
 

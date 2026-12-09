@@ -133,6 +133,7 @@ export default function DashboardPage() {
 
   React.useEffect(() => {
     const controller = new AbortController();
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 対象月の変更時は前の月の案内をクリアする。
     setShowMonthlyModal(false);
     apiFetch<any>(`/api/monthly-plans/${currentMonth}`, { signal: controller.signal })
       .then(() => {
@@ -155,11 +156,12 @@ export default function DashboardPage() {
     if (!dismissalReady || monthlyLoad.scope !== promptScope || !monthlyLoad.missing) return;
     if (promptHandledRef.current === promptScope) return;
     promptHandledRef.current = promptScope;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- プラン取得と保存設定の読み込み後に一度だけ案内を開く。
     if (!dismissed) setShowMonthlyModal(true);
   }, [dismissalReady, dismissed, monthlyLoad, promptScope]);
 
   return (
-    <div className="min-h-screen bg-[#0a0a0a] text-white p-4 md:p-8 font-sans selection:bg-primary/30">
+    <div className="flex-1 bg-[#0a0a0a] text-white p-4 md:p-8 font-sans selection:bg-primary/30">
       <AnimatePresence>
         {showMonthlyModal && (
           <MonthlyPlanModal
@@ -593,6 +595,7 @@ export function MonthlyPlanModal({ onClose, onPlanGenerated, onDismissMonth, mon
     generateAbortRef.current?.abort();
     generateRequestRef.current++;
     generateInFlightRef.current = false;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- AI OFFで通信を中断した直後に待機表示も解除する。
     setLoading(false);
     setError("");
   }, [aiEnabled]);
