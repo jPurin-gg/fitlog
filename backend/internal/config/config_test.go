@@ -108,35 +108,24 @@ func TestLoadSessionTTLHours(t *testing.T) {
 	}
 }
 
-func TestLoadSessionSecretLength(t *testing.T) {
-	tests := []struct {
-		name    string
-		secret  string
-		wantErr bool
-	}{
-		{name: "31バイトは拒否される", secret: strings.Repeat("s", 31), wantErr: true},
-		{name: "32バイトは受け入れられる", secret: strings.Repeat("s", 32), wantErr: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			setRequiredEnvironment(t)
-			t.Setenv("SESSION_SECRET", tt.secret)
-
-			cfg, err := Load()
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("Load() error = nil, want SESSION_SECRET error")
-				}
-				if !strings.Contains(err.Error(), "SESSION_SECRET") {
-					t.Fatalf("Load() error = %v, want mention of SESSION_SECRET", err)
-				}
-				return
-			}
+func TestLoadGeneratesSessionSigningKey(t *testing.T) {
+	setRequiredEnvironment(t)
+	for _, value := range []string{"", "short", strings.Repeat("s", 32)} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("SESSION_SECRET", value)
+			first, err := Load()
 			if err != nil {
 				t.Fatalf("Load() error = %v", err)
 			}
-			if string(cfg.SessionSecret) != tt.secret {
-				t.Fatalf("SessionSecret = %q, want %q", cfg.SessionSecret, tt.secret)
+			second, err := Load()
+			if err != nil {
+				t.Fatalf("second Load() error = %v", err)
+			}
+			if len(first.SessionSecret) != 32 || len(second.SessionSecret) != 32 {
+				t.Fatal("signing keys must be 32 bytes")
+			}
+			if string(first.SessionSecret) == string(second.SessionSecret) {
+				t.Fatal("separate server starts must have independent signing keys")
 			}
 		})
 	}
@@ -325,7 +314,7 @@ func TestDBConfigDSN(t *testing.T) {
 func setRequiredEnvironment(t *testing.T) {
 	t.Helper()
 	t.Setenv("APP_TIMEZONE", "UTC")
-	t.Setenv("SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("SESSION_SECRET", "")
 	t.Setenv("DB_USER", "fitlog_test")
 	t.Setenv("DB_NAME", "fitlog_test")
 	for _, name := range []string{

@@ -161,7 +161,7 @@ export default function CalendarPage() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0a0a0a] text-white p-4 md:p-8 font-sans selection:bg-primary/30">
+    <div className="flex-1 bg-[#0a0a0a] text-white p-4 md:p-8 font-sans selection:bg-primary/30">
       <div className="fixed top-[-10%] left-[-10%] w-[40%] h-[40%] bg-primary/10 blur-[120px] rounded-full pointer-events-none" />
       <div className="fixed bottom-[-10%] right-[-10%] w-[40%] h-[40%] bg-secondary/10 blur-[120px] rounded-full pointer-events-none" />
 
@@ -465,6 +465,7 @@ export function CalendarWorkoutEditor({
   const [showExerciseSelector, setShowExerciseSelector] = useState(false);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 日付変更時は取得前に読み込み表示へ戻す。
     setLoading(true);
     setError("");
     apiFetch<CalendarWorkout>(`/api/workouts/by-date/${date}`)
@@ -713,6 +714,7 @@ export function CalendarPlanEditor({
   const [showExerciseSelector, setShowExerciseSelector] = useState(false);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 日付変更時は取得前に読み込み表示へ戻す。
     setLoading(true);
     setError("");
     apiFetch<CalendarPlan>(`/api/workout-plans/${date}`)
