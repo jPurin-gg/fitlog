@@ -30,15 +30,16 @@ export default function BodyMeasurements({ onChanged }: { onChanged?: () => void
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState("");
 
-  const load = React.useCallback(async (signal?: AbortSignal) => {
-    try {
-      const data = await apiFetch<BodyMeasurement[]>("/api/body-measurements", { signal });
-      setMeasurements(Array.isArray(data) ? data : []);
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      console.error(err);
-      setMeasurements([]);
-    }
+  const load = React.useCallback((signal?: AbortSignal) => {
+    return apiFetch<BodyMeasurement[]>("/api/body-measurements", { signal })
+      .then(data => {
+        if (!signal?.aborted) setMeasurements(Array.isArray(data) ? data : []);
+      })
+      .catch(err => {
+        if (signal?.aborted || (err as Error)?.name === "AbortError") return;
+        console.error(err);
+        setMeasurements([]);
+      });
   }, []);
 
   React.useEffect(() => {

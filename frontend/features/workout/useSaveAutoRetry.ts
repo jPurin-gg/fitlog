@@ -34,9 +34,9 @@ export function useSaveAutoRetry({ locked, failed, online, retry }: SaveAutoRetr
   });
 
   // 保存に成功するなどして固定が解けたら、次の失敗に備えて数え直す。
-  React.useEffect(() => {
-    if (!locked) setProgress(initialProgress);
-  }, [locked]);
+  if (!locked && progress !== initialProgress) {
+    setProgress(initialProgress);
+  }
 
   // 回線が戻ったら待ち時間を置かずに再送し、間隔も最初から数え直す。
   React.useEffect(() => {
