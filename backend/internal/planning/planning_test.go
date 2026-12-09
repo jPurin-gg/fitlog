@@ -19,6 +19,158 @@ import (
 	"github.com/jPurin-gg/myfitlog-backend/internal/requestctx"
 )
 
+func TestSaveMonthlyPreservesWeekdayRoutinePairs(t *testing.T) {
+	legs := DayRoutine{DayName: "脚の日", Target: "脚", ExampleExercises: []string{"スクワット"}, ExerciseIDs: []string{"squat"}}
+	chest := DayRoutine{DayName: "胸の日", Target: "胸", ExampleExercises: []string{"ベンチプレス"}, ExerciseIDs: []string{"bench"}}
+	fullBody := DayRoutine{DayName: "全身の日", Target: "全身", ExampleExercises: []string{"スクワット", "ベンチプレス"}, ExerciseIDs: []string{"squat", "bench"}}
+	tests := []struct {
+		name         string
+		days         []int
+		routines     []DayRoutine
+		wantDays     []int
+		wantRoutines []DayRoutine
+	}{
+		{name: "unsorted weekdays", days: []int{5, 1}, routines: []DayRoutine{legs, chest}, wantDays: []int{1, 5}, wantRoutines: []DayRoutine{chest, legs}},
+		{name: "already sorted weekdays", days: []int{1, 5}, routines: []DayRoutine{chest, legs}, wantDays: []int{1, 5}, wantRoutines: []DayRoutine{chest, legs}},
+		{name: "Sunday sorts before Monday", days: []int{5, 0, 1}, routines: []DayRoutine{legs, fullBody, chest}, wantDays: []int{0, 1, 5}, wantRoutines: []DayRoutine{fullBody, chest, legs}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Date(2026, 8, 24, 10, 0, 0, 0, time.UTC)
+			repository := &monthlyRoutineRepository{newStartDailyRepository(now)}
+			service := NewService(repository, nil, nil, nil, clock.Fixed{Time: now}, time.Second)
+			input := MonthlyPlanInput{PlanName: "週のプラン", RecommendedDays: test.days, WeeklyRoutine: test.routines}
+			before, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			result, err := service.SaveMonthly(context.Background(), 1, "2026-08", input)
+			if err != nil {
+				t.Fatalf("SaveMonthly() error = %v", err)
+			}
+			after, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Fatalf("SaveMonthly() changed input: before = %s; after = %s", before, after)
+			}
+			assertMonthlyWeekdayRoutines(t, service, repository, result, test.wantDays, test.wantRoutines)
+		})
+	}
+}
+
+func TestSaveMonthlyRejectsAmbiguousWeekdays(t *testing.T) {
+	routine := DayRoutine{DayName: "胸の日", Target: "胸", ExampleExercises: []string{"ベンチプレス"}, ExerciseIDs: []string{"bench"}}
+	tests := []struct {
+		name         string
+		days         []int
+		routineCount int
+	}{
+		{name: "duplicate weekday", days: []int{1, 1}, routineCount: 2},
+		{name: "duplicate weekday with fewer routines", days: []int{1, 1}, routineCount: 1},
+		{name: "negative weekday", days: []int{-1}, routineCount: 1},
+		{name: "weekday above six", days: []int{7}, routineCount: 1},
+		{name: "invalid weekday with fewer routines", days: []int{7, 1}, routineCount: 1},
+		{name: "more weekdays than routines", days: []int{1, 5}, routineCount: 1},
+		{name: "more routines than weekdays", days: []int{1}, routineCount: 2},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Date(2026, 8, 24, 10, 0, 0, 0, time.UTC)
+			repository := newStartDailyRepository(now)
+			service := NewService(repository, nil, nil, nil, clock.Fixed{Time: now}, time.Second)
+			routines := make([]DayRoutine, test.routineCount)
+			for index := range routines {
+				routines[index] = routine
+			}
+			_, err := service.SaveMonthly(context.Background(), 1, "2026-08", MonthlyPlanInput{PlanName: "週のプラン", RecommendedDays: test.days, WeeklyRoutine: routines})
+			if err == nil || apperr.As(err).Status != 400 || apperr.As(err).Code != apperr.CodeValidation {
+				t.Fatalf("SaveMonthly() error = %#v, want validation error", err)
+			}
+			if repository.saveMonthlyCalls != 0 {
+				t.Fatalf("SaveMonthly() stored invalid input %d times", repository.saveMonthlyCalls)
+			}
+		})
+	}
+}
+
+func TestGenerateMonthlyPreservesWeekdayRoutinePairs(t *testing.T) {
+	legs := DayRoutine{DayName: "脚の日", Target: "脚", ExampleExercises: []string{"スクワット"}, ExerciseIDs: []string{"squat"}}
+	chest := DayRoutine{DayName: "胸の日", Target: "胸", ExampleExercises: []string{"ベンチプレス"}, ExerciseIDs: []string{"bench"}}
+	encoded, err := json.Marshal(MonthlyPlan{
+		PlanName: "週のプラン", Description: "説明", Rationale: "理由",
+		RecommendedDays: []int{5, 1}, WeeklyRoutine: []DayRoutine{legs, chest},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 8, 24, 10, 0, 0, 0, time.UTC)
+	repository := &monthlyRoutineRepository{newStartDailyRepository(now)}
+	repository.candidates = []Candidate{
+		{ID: "bench", Name: "ベンチプレス", PrimaryMuscles: []string{"胸"}},
+		{ID: "squat", Name: "スクワット", PrimaryMuscles: []string{"脚"}},
+	}
+	aiClient := &stubPlanningAI{complete: func(context.Context, ai.Request) (string, error) { return string(encoded), nil }}
+	service := NewService(repository, stubPlanningPreferences{}, aiClient, stubPlanningPrompts{}, clock.Fixed{Time: now}, time.Second)
+
+	result, err := service.GenerateMonthly(context.Background(), 1, "2026-08", GenerateMonthlyInput{Frequency: "週2回"})
+	if err != nil {
+		t.Fatalf("GenerateMonthly() error = %v", err)
+	}
+	assertMonthlyWeekdayRoutines(t, service, repository, result, []int{1, 5}, []DayRoutine{chest, legs})
+}
+
+type monthlyRoutineRepository struct{ *startDailyRepository }
+
+func (r *monthlyRoutineRepository) Monthly(context.Context, int, string) (MonthlyPlan, error) {
+	return r.savedMonthly, nil
+}
+
+func (*monthlyRoutineRepository) ResolveExercise(_ context.Context, _ int, exerciseID, _ string) (ExerciseStats, string, error) {
+	names := map[string]string{"bench": "ベンチプレス", "squat": "スクワット"}
+	name, exists := names[exerciseID]
+	if !exists {
+		return ExerciseStats{}, "", ErrExerciseNotFound
+	}
+	return ExerciseStats{Name: name, TargetSets: 3, TargetWeight: 40, TargetReps: 10}, exerciseID, nil
+}
+
+func assertMonthlyWeekdayRoutines(t *testing.T, service *Service, repository *monthlyRoutineRepository, result MonthlyPlan, wantDays []int, wantRoutines []DayRoutine) {
+	t.Helper()
+	if repository.saveMonthlyCalls != 1 {
+		t.Fatalf("SaveMonthly() calls = %d, want 1", repository.saveMonthlyCalls)
+	}
+	monthly, err := service.Monthly(context.Background(), 1, "2026-08")
+	if err != nil {
+		t.Fatalf("Monthly() error = %v", err)
+	}
+	for name, plan := range map[string]MonthlyPlan{"returned": result, "stored": repository.savedMonthly, "reloaded": monthly} {
+		if !slices.Equal(plan.RecommendedDays, wantDays) || !reflect.DeepEqual(plan.WeeklyRoutine, wantRoutines) {
+			t.Errorf("%s monthly schedule = %v, %#v; want %v, %#v", name, plan.RecommendedDays, plan.WeeklyRoutine, wantDays, wantRoutines)
+		}
+	}
+	dates := map[int]string{0: "2026-08-23", 1: "2026-08-24", 5: "2026-08-28"}
+	for index, weekday := range wantDays {
+		daily, err := service.Daily(context.Background(), 1, dates[weekday])
+		if err != nil {
+			t.Fatalf("Daily(%s) error = %v", dates[weekday], err)
+		}
+		want := wantRoutines[index]
+		if daily.Status != "draft" || daily.Plan.Target != want.Target || daily.Plan.WorkoutTitle != want.Target {
+			t.Errorf("Daily(%s) = %#v, want draft for %q", dates[weekday], daily, want.Target)
+		}
+		ids := make([]string, len(daily.Plan.Exercises))
+		for index, exercise := range daily.Plan.Exercises {
+			ids[index] = exercise.ExerciseID
+		}
+		if !slices.Equal(ids, want.ExerciseIDs) {
+			t.Errorf("Daily(%s) exercise IDs = %v, want %v", dates[weekday], ids, want.ExerciseIDs)
+		}
+	}
+}
+
 func TestGenerateMonthlyLogsFinalFeatureOutcome(t *testing.T) {
 	validPlan := MonthlyPlan{
 		PlanName:        "週1回プラン",
@@ -225,9 +377,17 @@ func TestStartDailySanitizesAIRefinement(t *testing.T) {
 			wantSaved:  base,
 		},
 		{
-			name: "exercise identity cannot be swapped",
+			name: "unknown exercise ID falls back",
 			response: with(func(plan *WorkoutPlan) {
 				plan.Exercises[0].ExerciseID, plan.Exercises[0].Name, plan.Exercises[0].LastMaxWeight = "squat", "スクワット", 999
+			}),
+			wantStatus: AIStatusFallback,
+			wantSaved:  base,
+		},
+		{
+			name: "exercise metadata uses base",
+			response: with(func(plan *WorkoutPlan) {
+				plan.Exercises[0].Name, plan.Exercises[0].LastMaxWeight = "スクワット", 999
 			}),
 			wantStatus: AIStatusApplied,
 			wantSaved:  base,
@@ -258,6 +418,92 @@ func TestStartDailySanitizesAIRefinement(t *testing.T) {
 			}
 			if repository.saveCalls != 1 || !reflect.DeepEqual(repository.savedPlan, test.wantSaved) {
 				t.Fatalf("saved plan = %#v; calls = %d; want %#v", repository.savedPlan, repository.saveCalls, test.wantSaved)
+			}
+		})
+	}
+}
+
+func TestStartDailyMatchesAIRefinementByExerciseID(t *testing.T) {
+	now := time.Date(2026, 8, 24, 10, 0, 0, 0, time.UTC)
+	exercises := []PlanExercise{
+		{ExerciseID: "bench", Name: "ベンチプレス", PlannedSets: 3, TargetWeight: 40, TargetReps: 10, LastMaxWeight: 50},
+		{ExerciseID: "squat", Name: "スクワット", PlannedSets: 4, TargetWeight: 100, TargetReps: 8, LastMaxWeight: 120},
+	}
+	bench := PlanExercise{ExerciseID: "bench", Name: "AIのベンチ", PlannedSets: 2, TargetWeight: 45, TargetReps: 12, LastMaxWeight: 999}
+	squat := PlanExercise{ExerciseID: "squat", Name: "AIのスクワット", PlannedSets: 5, TargetWeight: 110, TargetReps: 6, LastMaxWeight: 999}
+	invalidSquat := squat
+	invalidSquat.PlannedSets, invalidSquat.TargetWeight, invalidSquat.TargetReps = 0, 0, 0
+	tooManySets := bench
+	tooManySets.PlannedSets = 10
+	unknown := squat
+	unknown.ExerciseID = "unknown"
+	missingID := squat
+	missingID.ExerciseID = ""
+	duplicate := squat
+	duplicate.ExerciseID = bench.ExerciseID
+
+	tests := []struct {
+		name       string
+		response   []PlanExercise
+		wantStatus string
+		want       []PlanExercise
+	}{
+		{
+			name: "same order applies values by ID", response: []PlanExercise{bench, squat}, wantStatus: AIStatusApplied,
+			want: []PlanExercise{
+				{ExerciseID: "bench", Name: "ベンチプレス", PlannedSets: 2, TargetWeight: 45, TargetReps: 12, LastMaxWeight: 50},
+				{ExerciseID: "squat", Name: "スクワット", PlannedSets: 5, TargetWeight: 110, TargetReps: 6, LastMaxWeight: 120},
+			},
+		},
+		{
+			name: "reversed order applies values by ID", response: []PlanExercise{squat, bench}, wantStatus: AIStatusApplied,
+			want: []PlanExercise{
+				{ExerciseID: "bench", Name: "ベンチプレス", PlannedSets: 2, TargetWeight: 45, TargetReps: 12, LastMaxWeight: 50},
+				{ExerciseID: "squat", Name: "スクワット", PlannedSets: 5, TargetWeight: 110, TargetReps: 6, LastMaxWeight: 120},
+			},
+		},
+		{
+			name: "reversed order sanitizes values against matching base", response: []PlanExercise{invalidSquat, tooManySets}, wantStatus: AIStatusApplied,
+			want: []PlanExercise{
+				{ExerciseID: "bench", Name: "ベンチプレス", PlannedSets: 6, TargetWeight: 45, TargetReps: 12, LastMaxWeight: 50},
+				exercises[1],
+			},
+		},
+		{name: "unknown ID falls back", response: []PlanExercise{bench, unknown}, wantStatus: AIStatusFallback},
+		{name: "missing exercise falls back", response: []PlanExercise{bench}, wantStatus: AIStatusFallback},
+		{name: "empty ID falls back", response: []PlanExercise{bench, missingID}, wantStatus: AIStatusFallback},
+		{name: "duplicate ID falls back", response: []PlanExercise{bench, duplicate}, wantStatus: AIStatusFallback},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			repository := newStartDailyRepository(now)
+			repository.exercises = exercises
+			base := repository.basePlan()
+			response := base
+			response.WorkoutTitle, response.CoachNote = "AIタイトル", "AIメモ"
+			response.Exercises = test.response
+			encoded, err := json.Marshal(response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			aiClient := &stubPlanningAI{complete: func(context.Context, ai.Request) (string, error) {
+				return string(encoded), nil
+			}}
+			service := NewService(repository, nil, aiClient, stubPlanningPrompts{}, clock.Fixed{Time: now}, time.Second)
+			result, err := service.StartDaily(context.Background(), 1, now.Format("2006-01-02"), StartDailyInput{})
+			if err != nil || result.AIStatus != test.wantStatus || result.WorkoutID == 0 {
+				t.Fatalf("StartDaily() = %#v, %v; want ai_status %q and a started workout", result, err, test.wantStatus)
+			}
+			want := base
+			if test.wantStatus == AIStatusApplied {
+				want.WorkoutTitle, want.CoachNote, want.Exercises = response.WorkoutTitle, response.CoachNote, test.want
+			}
+			if aiClient.calls != 1 || repository.saveCalls != 1 || repository.saveContextErr != nil {
+				t.Fatalf("AI calls = %d; save calls = %d; context error = %v", aiClient.calls, repository.saveCalls, repository.saveContextErr)
+			}
+			if !reflect.DeepEqual(repository.savedPlan, want) || !reflect.DeepEqual(result.Plan, want) {
+				t.Fatalf("saved plan = %#v; returned plan = %#v; want %#v", repository.savedPlan, result.Plan, want)
 			}
 		})
 	}
@@ -391,21 +637,31 @@ type startDailyRepository struct {
 	resumeErr         error
 	resumeCalls       int
 	activeAfterResume bool
+	monthlyResult     *MonthlyPlan
+	dailyDates        []time.Time
+	workoutResult     TodayWorkout
+	workoutErr        error
+	workoutDates      []time.Time
+	exercises         []PlanExercise
 }
 
 func newStartDailyRepository(now time.Time) *startDailyRepository {
-	return &startDailyRepository{now: now, dailyErr: ErrNotFound}
+	return &startDailyRepository{now: now, dailyErr: ErrNotFound, workoutErr: ErrNotFound}
 }
 
 func (r *startDailyRepository) basePlan() WorkoutPlan {
+	exercises := r.exercises
+	if exercises == nil {
+		exercises = []PlanExercise{{
+			ExerciseID: "bench", Name: "ベンチプレス", PlannedSets: 3, TargetWeight: 40, TargetReps: 10, LastMaxWeight: 50,
+		}}
+	}
 	return WorkoutPlan{
 		WorkoutTitle:         "胸",
 		Target:               "胸",
 		EstimatedDurationMin: 30,
 		CoachNote:            "月間プランの今日のメニューに、直近の重量と目標セット数を反映します。",
-		Exercises: []PlanExercise{{
-			ExerciseID: "bench", Name: "ベンチプレス", PlannedSets: 3, TargetWeight: 40, TargetReps: 10, LastMaxWeight: 50,
-		}},
+		Exercises:            exercises,
 	}
 }
 
@@ -414,11 +670,17 @@ func (r *startDailyRepository) Monthly(context.Context, int, string) (MonthlyPla
 	if r.monthlyErr != nil {
 		return MonthlyPlan{}, r.monthlyErr
 	}
+	if r.monthlyResult != nil {
+		return *r.monthlyResult, nil
+	}
+	routine := DayRoutine{DayName: "1日目", Target: "胸"}
+	for _, exercise := range r.basePlan().Exercises {
+		routine.ExampleExercises = append(routine.ExampleExercises, exercise.Name)
+		routine.ExerciseIDs = append(routine.ExerciseIDs, exercise.ExerciseID)
+	}
 	return MonthlyPlan{
 		RecommendedDays: []int{int(r.now.Weekday())},
-		WeeklyRoutine: []DayRoutine{{
-			DayName: "1日目", Target: "胸", ExampleExercises: []string{"ベンチプレス"}, ExerciseIDs: []string{"bench"},
-		}},
+		WeeklyRoutine:   []DayRoutine{routine},
 	}, nil
 }
 
@@ -436,8 +698,14 @@ func (r *startDailyRepository) Candidates(context.Context, int) ([]Candidate, er
 	return r.candidates, nil
 }
 
-func (r *startDailyRepository) Daily(context.Context, int, time.Time) (PlanSession, error) {
+func (r *startDailyRepository) Daily(_ context.Context, _ int, date time.Time) (PlanSession, error) {
+	r.dailyDates = append(r.dailyDates, date)
 	return r.dailyResult, r.dailyErr
+}
+
+func (r *startDailyRepository) WorkoutOn(_ context.Context, _ int, date time.Time) (TodayWorkout, error) {
+	r.workoutDates = append(r.workoutDates, date)
+	return r.workoutResult, r.workoutErr
 }
 
 func (r *startDailyRepository) SaveDaily(ctx context.Context, _ int, date time.Time, plan WorkoutPlan) (PlanSession, error) {
@@ -584,11 +852,16 @@ func TestStartDailyPreservesPlanCommittedWhileAIWasRunning(t *testing.T) {
 	}
 }
 
-func (r *startDailyRepository) ResolveExercise(context.Context, int, string, string) (ExerciseStats, string, error) {
+func (r *startDailyRepository) ResolveExercise(_ context.Context, _ int, id, name string) (ExerciseStats, string, error) {
 	if r.resolveErr != nil {
 		return ExerciseStats{}, "", r.resolveErr
 	}
-	return ExerciseStats{Name: "ベンチプレス", TargetSets: 3, TargetWeight: 40, TargetReps: 10, MaxWeight: 50}, "bench", nil
+	for _, exercise := range r.basePlan().Exercises {
+		if exercise.ExerciseID == id || (id == "" && exercise.Name == name) {
+			return ExerciseStats{Name: exercise.Name, TargetSets: exercise.PlannedSets, TargetWeight: exercise.TargetWeight, TargetReps: exercise.TargetReps, MaxWeight: exercise.LastMaxWeight}, exercise.ExerciseID, nil
+		}
+	}
+	return ExerciseStats{}, "", ErrExerciseNotFound
 }
 
 func TestManualStartNeverNeedsMonthlyPlanOrAI(t *testing.T) {

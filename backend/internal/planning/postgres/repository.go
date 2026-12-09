@@ -50,7 +50,8 @@ func (r *Repository) MonthlyList(ctx context.Context, userID int) ([]planning.Mo
 
 func (r *Repository) SaveMonthly(ctx context.Context, userID int, month string, plan planning.MonthlyPlan) (planning.MonthlyPlan, error) {
 	restDays, _ := json.Marshal(planning.NormalizeWeekdays(plan.RestDays))
-	recommendedDays, _ := json.Marshal(planning.NormalizeWeekdays(plan.RecommendedDays))
+	// 曜日とルーティンはServiceで正規化済みの対応をそのまま保存する。
+	recommendedDays, _ := json.Marshal(plan.RecommendedDays)
 	routine, err := json.Marshal(plan.WeeklyRoutine)
 	if err != nil {
 		return planning.MonthlyPlan{}, err
@@ -69,7 +70,6 @@ func (r *Repository) SaveMonthly(ctx context.Context, userID int, month string, 
 	}
 	plan.PlanMonth = month
 	plan.RestDays = planning.NormalizeWeekdays(plan.RestDays)
-	plan.RecommendedDays = planning.NormalizeWeekdays(plan.RecommendedDays)
 	return plan, nil
 }
 
@@ -318,6 +318,31 @@ func (r *Repository) attachWorkout(ctx context.Context, userID int, date time.Ti
 		return planning.PlanSession{}, err
 	}
 	return session, nil
+}
+
+func (r *Repository) WorkoutOn(ctx context.Context, userID int, date time.Time) (planning.TodayWorkout, error) {
+	var result planning.TodayWorkout
+	var endedAt sql.NullTime
+	err := r.db.QueryRowContext(ctx, `
+		SELECT id, started_at, ended_at
+		FROM workouts
+		WHERE user_id=$1 AND started_at >= $2 AND started_at < $3
+		ORDER BY (ended_at IS NULL) DESC, started_at DESC, id DESC
+		LIMIT 1
+	`, userID, date, date.AddDate(0, 0, 1)).Scan(&result.ID, &result.StartedAt, &endedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return planning.TodayWorkout{}, planning.ErrNotFound
+	}
+	if err != nil {
+		return planning.TodayWorkout{}, err
+	}
+	result.Status = "active"
+	if endedAt.Valid {
+		ended := endedAt.Time
+		result.EndedAt = &ended
+		result.Status = "completed"
+	}
+	return result, nil
 }
 
 func (r *Repository) ResolveExercise(ctx context.Context, userID int, exerciseID, name string) (planning.ExerciseStats, string, error) {

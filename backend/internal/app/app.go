@@ -67,6 +67,7 @@ func NewHandler(db *sql.DB, cfg config.Config, logger *slog.Logger) http.Handler
 	mux.Handle("POST /api/body-measurements", protected(bodyHandler.Create))
 	mux.Handle("PUT /api/body-measurements/{measurementID}", protected(bodyHandler.Update))
 	mux.Handle("DELETE /api/body-measurements/{measurementID}", protected(bodyHandler.Delete))
+	mux.Handle("GET /api/today", protected(planningHandler.Today))
 	mux.Handle("GET /api/preferences", protected(profileHandler.Get))
 	mux.Handle("PUT /api/preferences", protected(profileHandler.Put))
 

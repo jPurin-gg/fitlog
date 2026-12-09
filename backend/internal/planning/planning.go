@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -103,6 +105,27 @@ type PlanSession struct {
 	Plan      WorkoutPlan `json:"plan"`
 }
 
+// TodayWorkout is the workout recorded on the app-timezone date returned by Today.
+type TodayWorkout struct {
+	ID        int        `json:"id"`
+	Status    string     `json:"status"`
+	StartedAt time.Time  `json:"started_at"`
+	EndedAt   *time.Time `json:"ended_at,omitempty"`
+}
+
+// Today is the single source of "today" for clients. Date and Timezone come
+// from the app clock; Plan is the saved daily plan (status "active"), a draft
+// built from the monthly plan (status "draft"), or nil when neither exists.
+// RestDay is true only when no daily plan is saved and the monthly plan marks
+// the weekday as a rest day.
+type Today struct {
+	Date     string        `json:"date"`
+	Timezone string        `json:"timezone"`
+	RestDay  bool          `json:"rest_day"`
+	Plan     *PlanSession  `json:"plan"`
+	Workout  *TodayWorkout `json:"workout"`
+}
+
 type ExerciseStats struct {
 	Name         string
 	TargetSets   int
@@ -122,6 +145,9 @@ type Repository interface {
 	ResumeDaily(ctx context.Context, userID int, date time.Time) (bool, error)
 	AttachWorkout(ctx context.Context, userID int, date time.Time) (PlanSession, error)
 	ResolveExercise(ctx context.Context, userID int, exerciseID, name string) (ExerciseStats, string, error)
+	// WorkoutOn returns the workout started in [date, date+1 day), preferring an
+	// unfinished one. It returns ErrNotFound when there is none.
+	WorkoutOn(ctx context.Context, userID int, date time.Time) (TodayWorkout, error)
 }
 
 type PreferencesReader interface {
@@ -180,13 +206,32 @@ func (s *Service) SaveMonthly(ctx context.Context, userID int, month string, inp
 	if err := ValidateMonth(month); err != nil {
 		return MonthlyPlan{}, err
 	}
-	plan := MonthlyPlan{PlanMonth: month, PlanName: strings.TrimSpace(input.PlanName), Frequency: strings.TrimSpace(input.Frequency), Description: strings.TrimSpace(input.Description), Rationale: strings.TrimSpace(input.Rationale), RestDays: NormalizeWeekdays(input.RestDays), RecommendedDays: NormalizeWeekdays(input.RecommendedDays), WeeklyRoutine: input.WeeklyRoutine}
+	plan := MonthlyPlan{PlanMonth: month, PlanName: strings.TrimSpace(input.PlanName), Frequency: strings.TrimSpace(input.Frequency), Description: strings.TrimSpace(input.Description), Rationale: strings.TrimSpace(input.Rationale), RestDays: NormalizeWeekdays(input.RestDays), RecommendedDays: input.RecommendedDays, WeeklyRoutine: input.WeeklyRoutine}
 	if plan.PlanName == "" || len(plan.WeeklyRoutine) == 0 {
 		return MonthlyPlan{}, apperr.Validation("月間プラン名とルーティンが必要です。", nil)
 	}
 	if err := validateSavedPlan(plan); err != nil {
 		return MonthlyPlan{}, err
 	}
+	for routineIndex := range plan.WeeklyRoutine {
+		routine := &plan.WeeklyRoutine[routineIndex]
+		for exerciseIndex, id := range routine.ExerciseIDs {
+			field := fmt.Sprintf("weekly_routine[%d].exercise_ids[%d]", routineIndex, exerciseIndex)
+			if strings.TrimSpace(id) == "" {
+				return MonthlyPlan{}, apperr.Validation("種目IDが必要です。", map[string]string{field: "required"})
+			}
+			// AI用候補の絞り込みを使わず、日次プランと同じ辞書でIDを照合する。
+			stats, resolvedID, err := s.repository.ResolveExercise(ctx, userID, id, "")
+			if errors.Is(err, ErrExerciseNotFound) {
+				return MonthlyPlan{}, apperr.Validation("月間プランの種目IDが辞書にありません。", map[string]string{field: "unknown exercise_id"})
+			}
+			if err != nil {
+				return MonthlyPlan{}, apperr.Internal(err)
+			}
+			routine.ExerciseIDs[exerciseIndex], routine.ExampleExercises[exerciseIndex] = resolvedID, stats.Name
+		}
+	}
+	normalizeMonthlySchedule(&plan)
 	saved, err := s.repository.SaveMonthly(ctx, userID, month, plan)
 	if err != nil {
 		return MonthlyPlan{}, apperr.Internal(err)
@@ -248,6 +293,7 @@ func (s *Service) GenerateMonthly(ctx context.Context, userID int, month string,
 		ai.LogFeatureOutcome(ctx, s.logger, ai.TaskMonthlyPlan, "invalid_output", aiStarted)
 		return MonthlyPlan{}, apperr.New(502, apperr.CodeAIUnavailable, "AIの月間プランが不完全です。")
 	}
+	normalizeMonthlySchedule(&plan)
 	saved, err := s.repository.SaveMonthly(ctx, userID, month, plan)
 	if err != nil {
 		ai.LogFeatureOutcome(ctx, s.logger, ai.TaskMonthlyPlan, "storage_error", aiStarted)
@@ -370,27 +416,91 @@ func (s *Service) StartDaily(ctx context.Context, userID int, dateText string, i
 	return session, nil
 }
 
-func (s *Service) basePlan(ctx context.Context, userID int, date time.Time) (WorkoutPlan, error) {
-	monthly, err := s.repository.Monthly(ctx, userID, date.Format("2006-01"))
-	if errors.Is(err, ErrNotFound) {
-		return WorkoutPlan{}, apperr.NotFound("今月の月間プランがまだありません。")
-	}
-	if err != nil {
-		return WorkoutPlan{}, apperr.Internal(err)
-	}
-	if len(monthly.WeeklyRoutine) == 0 {
-		return WorkoutPlan{}, apperr.NotFound("今月の月間プランがまだありません。")
-	}
-	index := -1
-	for i, day := range monthly.RecommendedDays {
-		if day == int(date.Weekday()) {
-			index = i
+// Today resolves the app-timezone date on the server and returns what a start
+// request for that date would use: the saved daily plan first, otherwise the
+// monthly-plan draft. Clients must not derive "today" from the browser clock.
+func (s *Service) Today(ctx context.Context, userID int) (Today, error) {
+	now := s.clock.Now()
+	year, month, day := now.Date()
+	date := time.Date(year, month, day, 0, 0, 0, 0, now.Location())
+	result := Today{Date: date.Format("2006-01-02"), Timezone: now.Location().String()}
+
+	session, err := s.repository.Daily(ctx, userID, date)
+	switch {
+	case err == nil:
+		session.AIStatus = AIStatusNotRequested
+		result.Plan = &session
+	case errors.Is(err, ErrNotFound):
+		monthly, monthlyErr := s.monthlyFor(ctx, userID, date)
+		if isNotFound(monthlyErr) {
 			break
 		}
+		if monthlyErr != nil {
+			return Today{}, monthlyErr
+		}
+		result.RestDay = routineIndex(monthly, date) < 0
+		base, buildErr := s.planFromMonthly(ctx, userID, date, monthly)
+		if isNotFound(buildErr) {
+			break
+		}
+		if buildErr != nil {
+			return Today{}, buildErr
+		}
+		result.Plan = &PlanSession{PlanDate: result.Date, Status: "draft", AIStatus: AIStatusNotRequested, Plan: base}
+	default:
+		return Today{}, apperr.Internal(err)
 	}
+
+	workout, err := s.repository.WorkoutOn(ctx, userID, date)
+	if err == nil {
+		result.Workout = &workout
+	} else if !errors.Is(err, ErrNotFound) {
+		return Today{}, apperr.Internal(err)
+	}
+	return result, nil
+}
+
+func (s *Service) basePlan(ctx context.Context, userID int, date time.Time) (WorkoutPlan, error) {
+	monthly, err := s.monthlyFor(ctx, userID, date)
+	if err != nil {
+		return WorkoutPlan{}, err
+	}
+	return s.planFromMonthly(ctx, userID, date, monthly)
+}
+
+func (s *Service) monthlyFor(ctx context.Context, userID int, date time.Time) (MonthlyPlan, error) {
+	monthly, err := s.repository.Monthly(ctx, userID, date.Format("2006-01"))
+	if errors.Is(err, ErrNotFound) {
+		return MonthlyPlan{}, apperr.NotFound("今月の月間プランがまだありません。")
+	}
+	if err != nil {
+		return MonthlyPlan{}, apperr.Internal(err)
+	}
+	if len(monthly.WeeklyRoutine) == 0 {
+		return MonthlyPlan{}, apperr.NotFound("今月の月間プランがまだありません。")
+	}
+	return monthly, nil
+}
+
+// routineIndex returns the weekly routine assigned to date's weekday, or -1
+// when the monthly plan treats that weekday as a rest day.
+func routineIndex(monthly MonthlyPlan, date time.Time) int {
+	for i, day := range monthly.RecommendedDays {
+		if day == int(date.Weekday()) {
+			if i < len(monthly.WeeklyRoutine) {
+				return i
+			}
+			return -1
+		}
+	}
+	return -1
+}
+
+func (s *Service) planFromMonthly(ctx context.Context, userID int, date time.Time, monthly MonthlyPlan) (WorkoutPlan, error) {
+	index := routineIndex(monthly, date)
 	routine := monthly.WeeklyRoutine[0]
 	coachNote := "今日は月間プラン上は休息日ですが、実施する場合に備えて軽めに調整します。"
-	if index >= 0 && index < len(monthly.WeeklyRoutine) {
+	if index >= 0 {
 		routine = monthly.WeeklyRoutine[index]
 		coachNote = "月間プランの今日のメニューに、直近の重量と目標セット数を反映します。"
 	}
@@ -433,22 +543,35 @@ func (s *Service) refineDaily(ctx context.Context, base WorkoutPlan) (WorkoutPla
 	if err := json.Unmarshal([]byte(prompt.JSONText(result)), &refined); err != nil || len(refined.Exercises) != len(base.Exercises) || refined.WorkoutTitle == "" {
 		return WorkoutPlan{}, apperr.Wrap(err, 502, apperr.CodeAIUnavailable, "AIのワークアウト計画を解析できません。")
 	}
-	for i := range refined.Exercises {
-		refined.Exercises[i].ExerciseID = base.Exercises[i].ExerciseID
-		refined.Exercises[i].Name = base.Exercises[i].Name
-		refined.Exercises[i].LastMaxWeight = base.Exercises[i].LastMaxWeight
-		if refined.Exercises[i].PlannedSets < 1 {
-			refined.Exercises[i].PlannedSets = base.Exercises[i].PlannedSets
+	refinedByID := make(map[string]PlanExercise, len(refined.Exercises))
+	for _, exercise := range refined.Exercises {
+		if _, exists := refinedByID[exercise.ExerciseID]; exercise.ExerciseID == "" || exists {
+			return WorkoutPlan{}, apperr.New(502, apperr.CodeAIUnavailable, "AIのワークアウト計画の種目が一致しません。")
 		}
-		if refined.Exercises[i].PlannedSets > 6 {
-			refined.Exercises[i].PlannedSets = 6
+		refinedByID[exercise.ExerciseID] = exercise
+	}
+	// Preserve the base order and match AI values by ID without modifying the fallback plan.
+	for i, baseExercise := range base.Exercises {
+		exercise, exists := refinedByID[baseExercise.ExerciseID]
+		if !exists {
+			return WorkoutPlan{}, apperr.New(502, apperr.CodeAIUnavailable, "AIのワークアウト計画の種目が一致しません。")
 		}
-		if refined.Exercises[i].TargetWeight <= 0 {
-			refined.Exercises[i].TargetWeight = base.Exercises[i].TargetWeight
+		delete(refinedByID, baseExercise.ExerciseID)
+		exercise.Name = baseExercise.Name
+		exercise.LastMaxWeight = baseExercise.LastMaxWeight
+		if exercise.PlannedSets < 1 {
+			exercise.PlannedSets = baseExercise.PlannedSets
 		}
-		if refined.Exercises[i].TargetReps <= 0 {
-			refined.Exercises[i].TargetReps = base.Exercises[i].TargetReps
+		if exercise.PlannedSets > 6 {
+			exercise.PlannedSets = 6
 		}
+		if exercise.TargetWeight <= 0 {
+			exercise.TargetWeight = baseExercise.TargetWeight
+		}
+		if exercise.TargetReps <= 0 {
+			exercise.TargetReps = baseExercise.TargetReps
+		}
+		refined.Exercises[i] = exercise
 	}
 	if refined.EstimatedDurationMin <= 0 {
 		refined.EstimatedDurationMin = base.EstimatedDurationMin
@@ -527,6 +650,11 @@ func ValidateMonth(value string) error {
 		return apperr.Validation("月はYYYY-MM形式で指定してください。", nil)
 	}
 	return nil
+}
+
+func isNotFound(err error) bool {
+	var appErr *apperr.Error
+	return errors.As(err, &appErr) && appErr.Status == http.StatusNotFound
 }
 
 func sameDate(left, right time.Time) bool {
