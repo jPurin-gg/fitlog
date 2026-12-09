@@ -94,6 +94,30 @@ beforeEach(() => {
 });
 
 describe("WorkoutPage record-first flow", () => {
+  it.each([[1, 1], [20, 20], [21, 20], [4294967296, 20], [-1, 1]])(
+    "保存済み予定の%sセットで開始・再開しても安全な%sセットで記録できる",
+    async (plannedSets, displayedSets) => {
+      useCommonHandlers("not_requested");
+      server.use(
+        http.post(new RegExp(`${apiOrigin}/api/workout-plans/[^/]+/start`), () => HttpResponse.json({
+          ...startedPlan,
+          plan: {
+            ...startedPlan.plan,
+            exercises: [{ ...startedPlan.plan.exercises[0], planned_sets: plannedSets }],
+          },
+        })),
+        http.post(`${apiOrigin}/api/workouts/42/sets`, () => HttpResponse.json({ id: 100, workout_id: 42 })),
+      );
+      const user = userEvent.setup();
+      renderWorkout(false);
+      await user.click(screen.getByRole("button", { name: /ワークアウトを開始/ }));
+      expect(await screen.findByText(`セット 1 / ${displayedSets}`)).toBeInTheDocument();
+      expect(screen.getByText(`${displayedSets}セット / 60kg × 8回`)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "セットを保存" }));
+      expect(await screen.findByText(/セットは保存済みです/)).toBeInTheDocument();
+    },
+  );
+
   it("終了確認をキャンセルすると記録を続けられる", async () => {
     useCommonHandlers();
     let finishes = 0;
@@ -664,7 +688,7 @@ describe("WorkoutPage 通信が不安定なとき", () => {
     expect(await screen.findByText("セットを保存できませんでした")).toBeInTheDocument();
     expect(screen.getByText("サーバーからの応答がありませんでした。通信環境を確認して、もう一度お試しください。")).toBeInTheDocument();
     expect(screen.getByText(/秒後に自動で再送します/)).toBeInTheDocument();
-    expect(screen.getByPlaceholderText("80")).toHaveValue(60);
+    expect(screen.getByPlaceholderText("80")).toHaveValue("60");
     expect(screen.getByPlaceholderText("80")).toBeDisabled();
     expect(screen.getByRole("button", { name: "終了" })).toBeDisabled();
 
@@ -748,12 +772,13 @@ describe("WorkoutPage 通信が不安定なとき", () => {
     await startWorkout(user, false);
 
     await user.click(screen.getByRole("button", { name: "目標セット数を変更" }));
-    await user.click(screen.getByRole("button", { name: "＋" }));
+    await user.click(screen.getByRole("button", { name: "目標セット数を増やす" }));
 
+    await user.click(screen.getByRole("button", { name: "確定" }));
     const message = await screen.findByRole("alert");
-    expect(message).toHaveTextContent("目標セット数を保存できませんでした。今回は4セットのまま記録できますが、次回には引き継がれません。");
+    expect(message).toHaveTextContent("サーバーに接続できませんでした。");
     expect(message).not.toHaveTextContent(/Bad Gateway|</);
-    expect(screen.getByText("セット 1 / 4")).toBeInTheDocument();
+    expect(screen.getByText("セット 1 / 3")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "セットを保存" })).toBeEnabled();
   });
 });

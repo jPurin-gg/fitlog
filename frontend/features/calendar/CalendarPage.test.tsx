@@ -8,6 +8,7 @@ import CalendarPage from "./CalendarPage";
 
 const API = "http://localhost:3000";
 const server = setupServer(
+  http.get(`${API}/api/today`, () => HttpResponse.json({ date: "2026-11-13", timezone: "Asia/Tokyo", rest_day: false, plan: null, workout: null })),
   http.get(`${API}/api/monthly-plans`, () => HttpResponse.json([])),
   http.get(`${API}/api/monthly-plans/:month`, () => HttpResponse.json({
     plan_month: "2026-11",

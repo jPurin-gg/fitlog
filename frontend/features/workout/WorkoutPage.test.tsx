@@ -26,6 +26,7 @@ const planSession = {
 let targetSetsBodies: unknown[] = [];
 let recordedSets: unknown[] = [];
 const server = setupServer(
+  http.get(`${API}/api/today`, () => HttpResponse.json({ date: "2026-11-13", timezone: "Asia/Tokyo", rest_day: false, plan: null, workout: null })),
   http.get(`${API}/api/exercises/:id/settings`, () => HttpResponse.json({ target_sets: 3 })),
   http.put(`${API}/api/exercises/:id/settings`, async ({ request }) => {
     const body = await request.json();
@@ -33,6 +34,7 @@ const server = setupServer(
     return HttpResponse.json(body);
   }),
   http.post(`${API}/api/workout-plans/:date/start`, () => HttpResponse.json(planSession)),
+  http.get(`${API}/api/workouts/:id`, () => HttpResponse.json({ summary: { exercises: [] } })),
   http.post(`${API}/api/workouts/:id/sets`, async ({ request }) => {
     recordedSets.push(await request.json());
     return HttpResponse.json({ id: 100 });

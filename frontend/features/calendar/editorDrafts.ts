@@ -1,4 +1,5 @@
 import { parseNumericInput, type NumericKind } from "@/components/NumericInput";
+import { MAX_TARGET_SETS, MIN_TARGET_SETS } from "@/lib/fitlog";
 import type { CalendarPlanExercise, CalendarWorkoutSet } from "./types";
 
 // 編集中は空欄や打ちかけの値を表せるよう、数値欄を文字列で持つ。
@@ -35,12 +36,13 @@ interface FieldRule {
   label: string;
   kind: NumericKind;
   min: number;
+  max?: number;
   emptyHint?: string;
 }
 
 const WEIGHT: FieldRule = { label: "重量", kind: "decimal", min: 0, emptyHint: "（自重は0）" };
 const REPS: FieldRule = { label: "回数", kind: "integer", min: 1 };
-const PLANNED_SETS: FieldRule = { label: "セット数", kind: "integer", min: 1 };
+const PLANNED_SETS: FieldRule = { label: "予定のセット数", kind: "integer", min: MIN_TARGET_SETS, max: MAX_TARGET_SETS };
 const DURATION: FieldRule = { label: "目安分", kind: "integer", min: 15 };
 
 /** 空欄は既定値で埋めずエラーにする。 */
@@ -50,6 +52,10 @@ function checkField(value: string, rule: FieldRule, errors: FieldErrors, key: st
     return Number.NaN;
   }
   const parsed = parseNumericInput(value, rule.kind);
+  if (rule.max !== undefined && (parsed === null || parsed < rule.min || parsed > rule.max)) {
+    errors[key] = `${rule.label}は${rule.min}〜${rule.max}の整数で指定してください。`;
+    return Number.NaN;
+  }
   if (parsed === null || parsed < rule.min) {
     errors[key] = `${rule.label}は${rule.min}以上の${rule.kind === "integer" ? "整数" : "数値"}で入力してください。`;
     return Number.NaN;

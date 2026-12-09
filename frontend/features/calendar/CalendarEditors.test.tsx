@@ -105,7 +105,7 @@ it("予定の空欄は既定値（45・3・10）に置き換えず、欄ごと�
   await userEvent.click(screen.getByRole("button", { name: "予定を保存" }));
 
   expect(duration).toHaveAccessibleDescription("目安分を入力してください。");
-  expect(sets).toHaveAccessibleDescription("セット数を入力してください。");
+  expect(sets).toHaveAccessibleDescription("予定のセット数を入力してください。");
   expect(reps).toHaveAccessibleDescription("回数を入力してください。");
   expect(weight).not.toHaveAttribute("aria-invalid");
   expect(screen.getByText(/入力内容を確認してください/)).toBeInTheDocument();

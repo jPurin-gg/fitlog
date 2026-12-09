@@ -355,6 +355,7 @@ export default function CalendarPage() {
                       {selectedStatus.workoutId && (
                         <Link
                           href={`/workouts/${selectedStatus.workoutId}`}
+                          aria-label="選択した日の詳細"
                           className="min-h-11 px-4 rounded-xl border border-white/10 bg-white/5 text-sm font-bold text-white/70 hover:bg-white/10 hover:text-white transition-colors flex items-center gap-2"
                         >
                           詳細 <ExternalLink className="h-4 w-4" />

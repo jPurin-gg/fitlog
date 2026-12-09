@@ -52,6 +52,12 @@ async function mockAPI(page: Page, overrides: (route: Route, request: Request) =
     const request = route.request();
     if (overrides(route, request)) return;
     if (isRequest(request, "GET", "/api/auth/me")) return respond(route, 200, { id: 1, nickname: "E2E user" });
+    if (isRequest(request, "GET", "/api/today")) {
+      return respond(route, 200, { date: startedPlan.plan_date, timezone: "Asia/Tokyo", rest_day: false, plan: null, workout: null });
+    }
+    if (isRequest(request, "GET", "/api/workouts/42")) {
+      return respond(route, 200, { id: 42, status: "active", summary: { ...summary, exercises: [] } });
+    }
     if (request.method() === "GET" && /\/api\/exercises\/[^/]+\/settings$/.test(new URL(request.url()).pathname)) {
       return respond(route, 200, { target_sets: 3 });
     }
@@ -105,6 +111,7 @@ test("応答しないAPIでも、起動・保存・終了が一定時間で再�
 
   // 終了: 「終了中...」のまま止まらず、もう一度終了できる。
   const finishRequest = page.waitForRequest(request => isRequest(request, "POST", "/api/workouts/42/finish"));
+  page.once("dialog", dialog => dialog.accept());
   await page.getByRole("button", { name: "終了", exact: true }).click();
   await finishRequest;
   await page.clock.fastForward(pastStandardTimeoutMs);

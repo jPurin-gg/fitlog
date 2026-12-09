@@ -26,7 +26,7 @@ import { ExerciseSelectorModal } from "@/features/exercises/components/ExerciseS
 import { WorkoutSummaryView, type WorkoutSummary } from "./components/WorkoutSummaryView";
 import { useOnlineStatus } from "@/hooks/useOnlineStatus";
 import { ApiError, apiErrorMessage } from "@/lib/api";
-import { displayPlanText } from "@/lib/fitlog";
+import { clampSetCount, displayPlanText, MAX_TARGET_SETS, MIN_TARGET_SETS } from "@/lib/fitlog";
 import { getToday } from "@/features/today/api";
 import { initialRecordFlowState, recordFlowReducer } from "./workoutFlow";
 import { finishWorkoutSession, getSetRecommendation, getSummaryComment, getTargetSets, getWorkoutDetail, recordWorkoutSet, startWorkoutPlan, updateTargetSets } from "./api";
@@ -143,8 +143,9 @@ export default function WorkoutPage() {
       if (workoutPlan) return;
       try {
         const data = await getTargetSets(currentExercise.id);
-        setTargetSets(data.target_sets ?? 3);
-        setTempTargetSets(data.target_sets ?? 3);
+        const sets = clampSetCount(data.target_sets ?? 3);
+        setTargetSets(sets);
+        setTempTargetSets(sets);
       } catch { /* デフォルト3セットのまま */ }
     };
     fetchTargetSets();
@@ -172,14 +173,14 @@ export default function WorkoutPage() {
 
   const changeTempTargetSets = (delta: number) => {
     setTargetSetsError(null);
-    setTempTargetSets(value => Math.min(20, Math.max(1, value + delta)));
+    setTempTargetSets(value => clampSetCount(value + delta));
   };
 
   // 増減は編集欄を開いたまま行い、確定したときだけ保存する。
   const saveTargetSets = async () => {
     if (savingTargetSets || saveInFlightRef.current || saveRetryLocked || finishInFlightRef.current) return;
     const exerciseID = currentExercise.id;
-    const value = tempTargetSets;
+    const value = clampSetCount(tempTargetSets);
     const requestID = ++targetSetsRequestRef.current;
     setSavingTargetSets(true);
     setTargetSetsError(null);
@@ -219,8 +220,9 @@ export default function WorkoutPage() {
     if (workoutPlan && index === currentExerciseIndex && ex.exercise_id === currentExercise.id) return;
     setCurrentExerciseIndex(index);
     setCurrentExercise({ id: ex.exercise_id, name: ex.name });
-    setTargetSets(ex.planned_sets || 3);
-    setTempTargetSets(ex.planned_sets || 3);
+    const sets = clampSetCount(ex.planned_sets ?? 3);
+    setTargetSets(sets);
+    setTempTargetSets(sets);
     setCurrentSet(nextSetByExerciseRef.current[ex.exercise_id] || 1);
     resetSetFlow();
     setFormData({
@@ -787,7 +789,7 @@ export default function WorkoutPage() {
               </div>
               {/* 進捗バー */}
               <div className="flex flex-wrap justify-end gap-1 max-w-[9rem]">
-                {Array.from({ length: targetSets }).map((_, i) => (
+                {Array.from({ length: clampSetCount(targetSets) }).map((_, i) => (
                   <div
                     key={i}
                     className={`h-1.5 w-5 rounded-full transition-colors ${
@@ -821,7 +823,7 @@ export default function WorkoutPage() {
                 <button
                   type="button"
                   onClick={() => changeTempTargetSets(-1)}
-                  disabled={finishing || recordTransitionLocked || savingTargetSets || tempTargetSets <= 1}
+                  disabled={finishing || recordTransitionLocked || savingTargetSets || tempTargetSets <= MIN_TARGET_SETS}
                   aria-label="目標セット数を減らす"
                   className="h-11 w-11 bg-white/10 rounded-xl text-white text-xl font-bold hover:bg-white/20 transition-colors flex items-center justify-center disabled:opacity-40"
                 >
@@ -833,7 +835,7 @@ export default function WorkoutPage() {
                 <button
                   type="button"
                   onClick={() => changeTempTargetSets(1)}
-                  disabled={finishing || recordTransitionLocked || savingTargetSets || tempTargetSets >= 20}
+                  disabled={finishing || recordTransitionLocked || savingTargetSets || tempTargetSets >= MAX_TARGET_SETS}
                   aria-label="目標セット数を増やす"
                   className="h-11 w-11 bg-white/10 rounded-xl text-white text-xl font-bold hover:bg-white/20 transition-colors flex items-center justify-center disabled:opacity-40"
                 >
@@ -895,7 +897,7 @@ export default function WorkoutPage() {
                       <span className="text-sm font-bold truncate">{ex.name}</span>
                     </div>
                     <div className="mt-1 text-[10px] text-white/40">
-                      {ex.planned_sets}セット / {ex.target_weight}kg × {ex.target_reps}回
+                      {clampSetCount(ex.planned_sets ?? 3)}セット / {ex.target_weight}kg × {ex.target_reps}回
                     </div>
                   </button>
                 ))}
