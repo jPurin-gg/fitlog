@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -211,6 +212,24 @@ func (s *Service) SaveMonthly(ctx context.Context, userID int, month string, inp
 	}
 	if err := validateSavedPlan(plan); err != nil {
 		return MonthlyPlan{}, err
+	}
+	for routineIndex := range plan.WeeklyRoutine {
+		routine := &plan.WeeklyRoutine[routineIndex]
+		for exerciseIndex, id := range routine.ExerciseIDs {
+			field := fmt.Sprintf("weekly_routine[%d].exercise_ids[%d]", routineIndex, exerciseIndex)
+			if strings.TrimSpace(id) == "" {
+				return MonthlyPlan{}, apperr.Validation("種目IDが必要です。", map[string]string{field: "required"})
+			}
+			// AI用候補の絞り込みを使わず、日次プランと同じ辞書でIDを照合する。
+			stats, resolvedID, err := s.repository.ResolveExercise(ctx, userID, id, "")
+			if errors.Is(err, ErrExerciseNotFound) {
+				return MonthlyPlan{}, apperr.Validation("月間プランの種目IDが辞書にありません。", map[string]string{field: "unknown exercise_id"})
+			}
+			if err != nil {
+				return MonthlyPlan{}, apperr.Internal(err)
+			}
+			routine.ExerciseIDs[exerciseIndex], routine.ExampleExercises[exerciseIndex] = resolvedID, stats.Name
+		}
 	}
 	normalizeMonthlySchedule(&plan)
 	saved, err := s.repository.SaveMonthly(ctx, userID, month, plan)
@@ -524,22 +543,35 @@ func (s *Service) refineDaily(ctx context.Context, base WorkoutPlan) (WorkoutPla
 	if err := json.Unmarshal([]byte(prompt.JSONText(result)), &refined); err != nil || len(refined.Exercises) != len(base.Exercises) || refined.WorkoutTitle == "" {
 		return WorkoutPlan{}, apperr.Wrap(err, 502, apperr.CodeAIUnavailable, "AIのワークアウト計画を解析できません。")
 	}
-	for i := range refined.Exercises {
-		refined.Exercises[i].ExerciseID = base.Exercises[i].ExerciseID
-		refined.Exercises[i].Name = base.Exercises[i].Name
-		refined.Exercises[i].LastMaxWeight = base.Exercises[i].LastMaxWeight
-		if refined.Exercises[i].PlannedSets < 1 {
-			refined.Exercises[i].PlannedSets = base.Exercises[i].PlannedSets
+	refinedByID := make(map[string]PlanExercise, len(refined.Exercises))
+	for _, exercise := range refined.Exercises {
+		if _, exists := refinedByID[exercise.ExerciseID]; exercise.ExerciseID == "" || exists {
+			return WorkoutPlan{}, apperr.New(502, apperr.CodeAIUnavailable, "AIのワークアウト計画の種目が一致しません。")
 		}
-		if refined.Exercises[i].PlannedSets > 6 {
-			refined.Exercises[i].PlannedSets = 6
+		refinedByID[exercise.ExerciseID] = exercise
+	}
+	// Preserve the base order and match AI values by ID without modifying the fallback plan.
+	for i, baseExercise := range base.Exercises {
+		exercise, exists := refinedByID[baseExercise.ExerciseID]
+		if !exists {
+			return WorkoutPlan{}, apperr.New(502, apperr.CodeAIUnavailable, "AIのワークアウト計画の種目が一致しません。")
 		}
-		if refined.Exercises[i].TargetWeight <= 0 {
-			refined.Exercises[i].TargetWeight = base.Exercises[i].TargetWeight
+		delete(refinedByID, baseExercise.ExerciseID)
+		exercise.Name = baseExercise.Name
+		exercise.LastMaxWeight = baseExercise.LastMaxWeight
+		if exercise.PlannedSets < 1 {
+			exercise.PlannedSets = baseExercise.PlannedSets
 		}
-		if refined.Exercises[i].TargetReps <= 0 {
-			refined.Exercises[i].TargetReps = base.Exercises[i].TargetReps
+		if exercise.PlannedSets > 6 {
+			exercise.PlannedSets = 6
 		}
+		if exercise.TargetWeight <= 0 {
+			exercise.TargetWeight = baseExercise.TargetWeight
+		}
+		if exercise.TargetReps <= 0 {
+			exercise.TargetReps = baseExercise.TargetReps
+		}
+		refined.Exercises[i] = exercise
 	}
 	if refined.EstimatedDurationMin <= 0 {
 		refined.EstimatedDurationMin = base.EstimatedDurationMin
