@@ -7,9 +7,16 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import WorkoutPage from "./page";
 import { AISettingsProvider } from "@/components/AISettings";
+import { apiTimeouts } from "@/lib/api";
 
 const apiOrigin = "http://localhost:3000";
-const server = setupServer();
+const server = setupServer(
+  http.get(`${apiOrigin}/api/today`, () => HttpResponse.json({
+    date: "2026-08-24", timezone: "Asia/Tokyo", rest_day: false, plan: null, workout: null,
+  })),
+);
+const defaultStandardTimeoutMs = apiTimeouts.standardMs;
+const emptySummary = { total_sets: 0, total_reps: 0, total_volume: 0, duration_min: 1, pr_count: 0, exercises: [] };
 
 const startedPlan = {
   id: 10,
@@ -55,21 +62,145 @@ function renderWorkout(aiEnabled = true) {
   return render(<AISettingsProvider userID={1}><WorkoutPage /></AISettingsProvider>);
 }
 
-async function startWorkout(user: ReturnType<typeof userEvent.setup>) {
-  renderWorkout();
+async function startWorkout(user: ReturnType<typeof userEvent.setup>, aiEnabled = true) {
+  renderWorkout(aiEnabled);
   await user.click(screen.getByRole("button", { name: /ワークアウトを開始/ }));
   await screen.findByRole("heading", { name: "ワークアウト中" });
 }
 
+// ブラウザの回線状態（navigator.onLine と online / offline イベント）を切り替える。
+function setBrowserOnline(online: boolean) {
+  Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => online });
+  act(() => {
+    window.dispatchEvent(new Event(online ? "online" : "offline"));
+  });
+}
+
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
-afterEach(() => server.resetHandlers());
+afterEach(() => {
+  server.resetHandlers();
+  apiTimeouts.standardMs = defaultStandardTimeoutMs;
+  Reflect.deleteProperty(window.navigator, "onLine");
+});
 afterAll(() => server.close());
 
 beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => undefined);
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  server.use(http.get(`${apiOrigin}/api/workouts/42`, () => HttpResponse.json({
+    id: 42, status: "active",
+    summary: { total_sets: 0, total_reps: 0, total_volume: 0, duration_min: 0, pr_count: 0, exercises: [] },
+  })));
 });
 
 describe("WorkoutPage record-first flow", () => {
+  it("終了確認をキャンセルすると記録を続けられる", async () => {
+    useCommonHandlers();
+    let finishes = 0;
+    server.use(http.post(`${apiOrigin}/api/workouts/42/finish`, () => {
+      finishes++;
+      return HttpResponse.json({ summary: { total_sets: 0, total_reps: 0, total_volume: 0, duration_min: 1, pr_count: 0, exercises: [] } });
+    }));
+    const user = userEvent.setup();
+    await startWorkout(user);
+    vi.mocked(window.confirm).mockReturnValueOnce(false);
+    await user.click(screen.getByRole("button", { name: "終了" }));
+    expect(window.confirm).toHaveBeenCalledWith("ワークアウトを終了しますか？保存済みのセットで集計します。");
+    expect(finishes).toBe(0);
+    expect(screen.getByRole("heading", { name: "ワークアウト中" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "セットを保存" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "終了" }));
+    await screen.findByRole("heading", { name: "今日のまとめ" });
+    expect(finishes).toBe(1);
+  });
+
+  it("終了後に新しく始めても同じ記録へ次のセットを追記し、再度終了できる", async () => {
+    useCommonHandlers();
+    const sets: { exercise_id: string; set_order: number; weight: number; reps: number }[] = [];
+    let starts = 0;
+    let finishes = 0;
+    const summary = () => ({
+      total_sets: sets.length, total_reps: sets.length * 8, total_volume: sets.length * 480, duration_min: 4, pr_count: 0,
+      exercises: sets.length ? [{ exercise_id: "bench_press", name: "ベンチプレス", sets: sets.length, last_set_order: sets.length, total_reps: sets.length * 8, best_weight: 60, total_volume: sets.length * 480 }] : [],
+    });
+    server.use(
+      http.post(new RegExp(`${apiOrigin}/api/workout-plans/[^/]+/start`), () => {
+        starts++;
+        return HttpResponse.json({ ...startedPlan, resumed: starts > 1, ai_status: "not_requested" });
+      }),
+      http.get(`${apiOrigin}/api/workouts/42`, () => HttpResponse.json({ id: 42, status: "active", summary: summary() })),
+      http.post(`${apiOrigin}/api/workouts/42/sets`, async ({ request }) => {
+        sets.push(await request.json() as typeof sets[number]);
+        return HttpResponse.json({ id: 100 + sets.length, workout_id: 42 });
+      }),
+      http.post(`${apiOrigin}/api/workouts/42/finish`, () => {
+        finishes++;
+        return HttpResponse.json({ workout_id: 42, status: "completed", summary: summary() });
+      }),
+    );
+    const user = userEvent.setup();
+    renderWorkout(false);
+    await user.click(screen.getByRole("button", { name: /ワークアウトを開始/ }));
+    await screen.findByRole("heading", { name: "ワークアウト中" });
+    await user.click(screen.getByRole("button", { name: "セットを保存" }));
+    await screen.findByText(/セットは保存済みです/);
+    await user.click(screen.getByRole("button", { name: "終了" }));
+    await screen.findByRole("heading", { name: "今日のまとめ" });
+    expect(screen.getByText("480", { exact: true })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "新しく始める" }));
+    await user.click(screen.getByRole("button", { name: /ワークアウトを開始/ }));
+    await screen.findByRole("heading", { name: "ワークアウト中" });
+    expect(screen.getByText("セット 2 / 3")).toBeInTheDocument();
+    expect(screen.getByText(/今日のワークアウトを再開しました/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "セットを保存" }));
+    await screen.findByText(/セットは保存済みです/);
+    await user.click(screen.getByRole("button", { name: "ワークアウト終了" }));
+    await screen.findByRole("heading", { name: "今日のまとめ" });
+    expect(screen.getByText("960", { exact: true })).toBeInTheDocument();
+    expect(screen.getByText("2セット")).toBeInTheDocument();
+    expect(sets.map(set => set.set_order)).toEqual([1, 2]);
+    expect(starts).toBe(2);
+    expect(finishes).toBe(2);
+    expect(window.confirm).toHaveBeenCalledTimes(2);
+  });
+
+  it("再開済み記録の取得に失敗したら保存画面へ進まず、再試行で選択種目のセット番号を復元する", async () => {
+    useCommonHandlers();
+    let reads = 0;
+    const inputs: unknown[] = [];
+    server.use(
+      http.get(`${apiOrigin}/api/workouts/42`, () => {
+        reads++;
+        if (reads === 1) return HttpResponse.json({ detail: "記録を取得できませんでした。" }, { status: 404 });
+        return HttpResponse.json({ id: 42, status: "active", summary: {
+          total_sets: 2, total_reps: 16, total_volume: 960, duration_min: 4, pr_count: 0,
+          exercises: [{ exercise_id: "squat", name: "スクワット", sets: 2, last_set_order: 7, total_reps: 16, best_weight: 60, total_volume: 960 }],
+        } });
+      }),
+      http.post(new RegExp(`${apiOrigin}/api/workout-plans/[^/]+/start`), async ({ request }) => {
+        inputs.push(await request.json());
+        // 別の開始が先に再開を完了していても、既存セットは復元する。
+        return HttpResponse.json({ ...startedPlan, resumed: false, ai_status: "not_requested" });
+      }),
+      http.get(`${apiOrigin}/api/exercises/favorites`, () => HttpResponse.json([])),
+      http.get(`${apiOrigin}/api/exercises/recent`, () => HttpResponse.json([])),
+      http.get(`${apiOrigin}/api/exercises`, () => HttpResponse.json([{ id: "squat", name: "スクワット", category: "strength" }])),
+    );
+    const user = userEvent.setup();
+    renderWorkout(false);
+    await user.click(screen.getByRole("button", { name: /ワークアウトを開始/ }));
+    await screen.findByText("記録を取得できませんでした。");
+    expect(screen.queryByRole("button", { name: "セットを保存" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "自分で種目を選んで始める" }));
+    await user.type(screen.getByPlaceholderText("種目名で検索..."), "スクワット");
+    await user.click(await screen.findByRole("button", { name: /^スクワット/ }));
+    await screen.findByRole("heading", { name: "ワークアウト中" });
+    expect(screen.getByRole("heading", { name: "スクワット" })).toBeInTheDocument();
+    expect(screen.getByText("セット 8 / 3")).toBeInTheDocument();
+    expect(inputs).toEqual([{ use_ai: false }, { use_ai: false, exercise_id: "squat" }]);
+  });
+
   it("セット保存を先に確定し、AIを待たずに次セットへ進める", async () => {
     useCommonHandlers();
     const recommendation = deferred<Response>();
@@ -431,6 +562,48 @@ describe("WorkoutPage record-first flow", () => {
     expect(screen.getByRole("switch")).not.toBeChecked();
   });
 
+  it("ブラウザの日付ではなくサーバーが返した今日の日付で開始する", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    // 2026-08-24T12:00Z はどのタイムゾーンでも8/24か8/25。テスト実行環境のTZに依存せず
+    // ブラウザ由来の日付と区別できるよう、サーバーの今日にはそのどちらでもない日付を返す。
+    vi.setSystemTime(new Date("2026-08-24T12:00:00Z"));
+    const startedDates: string[] = [];
+    server.use(
+      http.get(`${apiOrigin}/api/today`, () => HttpResponse.json({
+        date: "2026-08-26", timezone: "Asia/Tokyo", rest_day: false, plan: null, workout: null,
+      })),
+      http.get(`${apiOrigin}/api/exercises/:exerciseID/settings`, () => HttpResponse.json({ target_sets: 3 })),
+      http.post(`${apiOrigin}/api/workout-plans/:date/start`, ({ params }) => {
+        startedDates.push(String(params.date));
+        return HttpResponse.json({ ...startedPlan, plan_date: String(params.date) });
+      }),
+    );
+    try {
+      const user = userEvent.setup();
+      await startWorkout(user);
+      expect(startedDates).toEqual(["2026-08-26"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("今日の日付を取得できなければ開始せずにエラーを表示する", async () => {
+    let starts = 0;
+    server.use(
+      http.get(`${apiOrigin}/api/today`, () => HttpResponse.json(
+        { status: 500, detail: "処理中にエラーが発生しました。" },
+        { status: 500, headers: { "Content-Type": "application/problem+json" } },
+      )),
+      http.get(`${apiOrigin}/api/exercises/:exerciseID/settings`, () => HttpResponse.json({ target_sets: 3 })),
+      http.post(`${apiOrigin}/api/workout-plans/:date/start`, () => { starts++; return HttpResponse.json(startedPlan); }),
+    );
+    const user = userEvent.setup();
+    renderWorkout();
+    await user.click(screen.getByRole("button", { name: /ワークアウトを開始/ }));
+    expect(await screen.findByText("処理中にエラーが発生しました。")).toBeInTheDocument();
+    expect(starts).toBe(0);
+  });
+
   it("種目を往復しても次のセット番号を保つ", async () => {
     const twoExercisePlan = {
       ...startedPlan,
@@ -468,5 +641,119 @@ describe("WorkoutPage record-first flow", () => {
 
     await user.click(screen.getByRole("button", { name: /^ベンチプレス/ }));
     expect(screen.getByText("セット 2 / 3")).toBeInTheDocument();
+  });
+});
+
+describe("WorkoutPage 通信が不安定なとき", () => {
+  it("応答しない保存を待ち時間で打ち切り、同じ冪等キーの再試行で保存する", async () => {
+    useCommonHandlers();
+    const hung = deferred<Response>();
+    const keys: string[] = [];
+    server.use(
+      http.post(`${apiOrigin}/api/workouts/42/sets`, ({ request }) => {
+        keys.push(request.headers.get("Idempotency-Key") || "");
+        return keys.length === 1 ? hung.promise : HttpResponse.json({ id: 106, workout_id: 42 });
+      }),
+    );
+    const user = userEvent.setup();
+    await startWorkout(user, false);
+    apiTimeouts.standardMs = 100;
+
+    await user.click(screen.getByRole("button", { name: "セットを保存" }));
+
+    expect(await screen.findByText("セットを保存できませんでした")).toBeInTheDocument();
+    expect(screen.getByText("サーバーからの応答がありませんでした。通信環境を確認して、もう一度お試しください。")).toBeInTheDocument();
+    expect(screen.getByText(/秒後に自動で再送します/)).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("80")).toHaveValue(60);
+    expect(screen.getByPlaceholderText("80")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "終了" })).toBeDisabled();
+
+    apiTimeouts.standardMs = defaultStandardTimeoutMs;
+    await user.click(screen.getByRole("button", { name: "セットの保存を再試行" }));
+
+    expect(await screen.findByText(/セットは保存済みです/)).toBeInTheDocument();
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it("オフライン中は再送を待ち、回線が戻ると同じ冪等キーで自動再送する", async () => {
+    useCommonHandlers();
+    const keys: string[] = [];
+    server.use(
+      http.post(`${apiOrigin}/api/workouts/42/sets`, ({ request }) => {
+        keys.push(request.headers.get("Idempotency-Key") || "");
+        return keys.length === 1 ? HttpResponse.error() : HttpResponse.json({ id: 107, workout_id: 42 });
+      }),
+    );
+    const user = userEvent.setup();
+    await startWorkout(user, false);
+
+    setBrowserOnline(false);
+    expect(screen.getByText(/オフラインです。入力内容はこの画面に残ります/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "セットを保存" }));
+    expect(await screen.findByText("セットを保存できませんでした")).toBeInTheDocument();
+    expect(screen.getByText("オフラインです。回線が戻ると自動で再送します。")).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("80")).toBeDisabled();
+    expect(keys).toHaveLength(1);
+
+    setBrowserOnline(true);
+
+    expect(await screen.findByText(/セットは保存済みです/)).toBeInTheDocument();
+    expect(screen.queryByText(/オフラインです/)).not.toBeInTheDocument();
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it("応答しない終了を待ち時間で打ち切り、もう一度終了できる", async () => {
+    useCommonHandlers();
+    const hung = deferred<Response>();
+    let finishCalls = 0;
+    server.use(
+      http.post(`${apiOrigin}/api/workouts/42/finish`, () => {
+        finishCalls += 1;
+        return finishCalls === 1 ? hung.promise : HttpResponse.json({ summary: emptySummary });
+      }),
+    );
+    const user = userEvent.setup();
+    await startWorkout(user, false);
+    apiTimeouts.standardMs = 100;
+
+    await user.click(screen.getByRole("button", { name: "終了" }));
+
+    expect(await screen.findByText("ワークアウトを終了できませんでした")).toBeInTheDocument();
+    expect(screen.getByText("サーバーからの応答がありませんでした。通信環境を確認して、もう一度お試しください。")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "終了" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "セットを保存" })).toBeEnabled();
+    expect(screen.getByPlaceholderText("80")).toBeEnabled();
+
+    apiTimeouts.standardMs = defaultStandardTimeoutMs;
+    await user.click(screen.getByRole("button", { name: "もう一度試す" }));
+
+    expect(await screen.findByRole("heading", { name: "今日のまとめ" })).toBeInTheDocument();
+    expect(finishCalls).toBe(2);
+  });
+
+  it("目標セット数を保存できなかったことを伝え、記録は続けられる", async () => {
+    useCommonHandlers("not_requested");
+    server.use(
+      http.put(`${apiOrigin}/api/exercises/:exerciseID/settings`, () => new HttpResponse(
+        "<html><body><h1>502 Bad Gateway</h1></body></html>",
+        { status: 502, headers: { "Content-Type": "text/html" } },
+      )),
+    );
+    const user = userEvent.setup();
+    await startWorkout(user, false);
+
+    await user.click(screen.getByRole("button", { name: "目標セット数を変更" }));
+    await user.click(screen.getByRole("button", { name: "＋" }));
+
+    const message = await screen.findByRole("alert");
+    expect(message).toHaveTextContent("目標セット数を保存できませんでした。今回は4セットのまま記録できますが、次回には引き継がれません。");
+    expect(message).not.toHaveTextContent(/Bad Gateway|</);
+    expect(screen.getByText("セット 1 / 4")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "セットを保存" })).toBeEnabled();
   });
 });

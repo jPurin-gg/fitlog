@@ -8,21 +8,15 @@ import { NumericInput } from "@/components/NumericInput";
 import { ExerciseSelectorModal } from "@/features/exercises/components/ExerciseSelectorModal";
 import { useBodyScrollLock } from "@/hooks/useBodyScrollLock";
 import { ApiError, apiErrorMessage, apiFetch } from "@/lib/api";
-import { displayPlanText, formatLocalDate, formatPlanMonth } from "@/lib/fitlog";
+import { displayPlanText, formatPlanMonth } from "@/lib/fitlog";
+import { isFutureDateKey, monthKeyOf, toDateKey } from "@/features/today/date";
+import { useToday } from "@/features/today/useToday";
 import { fieldKey, numberToInput, toPlanExerciseDraft, toWorkoutSetDraft, validatePlanDraft, validateWorkoutSets, withoutFieldError, type FieldErrors, type PlanExerciseDraft, type WorkoutSetDraft } from "./editorDrafts";
 import type { CalendarPlan, CalendarWorkout, DayRoutine, MonthlyPlan, PlannedWorkoutDay, WorkedOutDay } from "./types";
 
 function dateFromPlanMonth(planMonth: string) {
   const [year, month] = planMonth.split("-").map(Number);
   return new Date(year, (month || 1) - 1, 1);
-}
-
-function isFutureDateKey(dateKey: string) {
-  const [year, month, day] = dateKey.split("-").map(Number);
-  const target = new Date(year, (month || 1) - 1, day || 1);
-  const today = new Date();
-  const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  return target > todayStart;
 }
 
 const WEEKDAY_OPTIONS = [
@@ -53,8 +47,26 @@ export default function CalendarPage() {
   const [plannedDays, setPlannedDays] = useState<PlannedWorkoutDay[]>([]);
   const [editingDate, setEditingDate] = useState<string | null>(null);
   // 選んだ日はグリッドの下に内容を出す。初期値は今日で、別の月を表示中は未選択として扱う。
-  const [selectedDateKey, setSelectedDateKey] = useState(() => formatLocalDate(new Date()));
+  const [chosenDateKey, setSelectedDateKey] = useState<string | null>(null);
   const selectedPlanMonth = formatPlanMonth(currentDate);
+  // 「今日」と過去・未来の判定はサーバー（APP_TIMEZONE）の日付だけを使う。
+  const { today: serverToday } = useToday();
+  const todayKey = serverToday?.date ?? null;
+  const selectedDateKey = chosenDateKey ?? todayKey ?? "";
+  const todayMonth = todayKey ? monthKeyOf(todayKey) : null;
+  const initialMonthRef = React.useRef(selectedPlanMonth);
+
+  useEffect(() => {
+    const initialMonth = initialMonthRef.current;
+    if (!todayMonth || !initialMonth) return;
+    initialMonthRef.current = "";
+    // 初期表示の月だけサーバーの今月に合わせる。利用者が移動した後は動かさない。
+    setCurrentDate(prev => (
+      formatPlanMonth(prev) === initialMonth && todayMonth !== initialMonth
+        ? dateFromPlanMonth(todayMonth)
+        : prev
+    ));
+  }, [todayMonth]);
 
   const refreshCalendarData = React.useCallback(() => {
     return apiFetch<{ worked_out_dates?: number[]; worked_out_days?: WorkedOutDay[]; planned_days?: PlannedWorkoutDay[] }>(`/api/calendar?year=${currentDate.getFullYear()}&month=${currentDate.getMonth() + 1}`)
@@ -104,7 +116,7 @@ export default function CalendarPage() {
 
   const year = currentDate.getFullYear();
   const month = currentDate.getMonth();
-  const isSelectedCurrentMonth = selectedPlanMonth === formatPlanMonth(new Date());
+  const isSelectedCurrentMonth = selectedPlanMonth === todayMonth;
 
   const daysInMonth = new Date(year, month + 1, 0).getDate();
   const firstDayOfMonth = new Date(year, month, 1).getDay();
@@ -117,13 +129,11 @@ export default function CalendarPage() {
     days.push(i);
   }
 
-  const today = new Date();
-  const isCurrentMonth = today.getFullYear() === year && today.getMonth() === month;
-
   const getDayStatus = (dateNum: number | null) => {
     if (!dateNum) return { isToday: false, isWorkedOut: false, isPlanned: false, type: "", workoutId: null as number | null };
     const dateObj = new Date(year, month, dateNum);
-    const isToday = isCurrentMonth && dateNum === today.getDate();
+    const dateKey = toDateKey(year, month, dateNum);
+    const isToday = dateKey === todayKey;
     const isWorkedOut = workedOutDates.includes(dateNum);
     
     const plannedDay = plannedDays.find(d => d.date === dateNum);
@@ -152,7 +162,7 @@ export default function CalendarPage() {
       type,
       workoutId,
       plannedTarget,
-      isPlanned: isPlanned && !isWorkedOut && (!isCurrentMonth || dateObj >= new Date(today.getFullYear(), today.getMonth(), today.getDate())) 
+      isPlanned: isPlanned && !isWorkedOut && (!isSelectedCurrentMonth || (todayKey !== null && dateKey >= todayKey))
     };
   };
 
@@ -163,10 +173,10 @@ export default function CalendarPage() {
   const dateKeyOf = (day: number) => `${selectedPlanMonth}-${String(day).padStart(2, "0")}`;
   const selectedDay = selectedDateKey.startsWith(`${selectedPlanMonth}-`) ? Number(selectedDateKey.slice(-2)) : null;
   const selectedStatus = selectedDay ? getDayStatus(selectedDay) : null;
-  const selectedIsFuture = selectedDay ? isFutureDateKey(selectedDateKey) : false;
+  const selectedIsFuture = todayKey !== null && isFutureDateKey(selectedDateKey, todayKey);
 
   return (
-    <div className="min-h-screen bg-[#0a0a0a] text-white px-3 py-4 sm:p-4 md:p-8 font-sans selection:bg-primary/30">
+    <div className="flex-1 bg-[#0a0a0a] text-white px-3 py-4 sm:p-4 md:p-8 font-sans selection:bg-primary/30">
       <div className="fixed top-[-10%] left-[-10%] w-[40%] h-[40%] bg-primary/10 blur-[120px] rounded-full pointer-events-none" />
       <div className="fixed bottom-[-10%] right-[-10%] w-[40%] h-[40%] bg-secondary/10 blur-[120px] rounded-full pointer-events-none" />
 
@@ -182,8 +192,9 @@ export default function CalendarPage() {
             </div>
           </div>
           <button
-            onClick={() => setCurrentDate(new Date())}
-            className="self-start sm:self-auto px-4 py-2 bg-white/5 border border-white/10 rounded-xl text-xs font-bold text-white/60 hover:text-white hover:bg-white/10 transition-colors"
+            onClick={() => todayMonth && setCurrentDate(dateFromPlanMonth(todayMonth))}
+            disabled={!todayMonth}
+            className="self-start sm:self-auto px-4 py-2 bg-white/5 border border-white/10 rounded-xl text-xs font-bold text-white/60 hover:text-white hover:bg-white/10 transition-colors disabled:opacity-40 disabled:pointer-events-none"
           >
             今月へ戻る
           </button>
@@ -279,6 +290,7 @@ export default function CalendarPage() {
                       type="button"
                       onClick={() => setSelectedDateKey(dateKey)}
                       aria-pressed={selected}
+                      aria-current={status.isToday ? "date" : undefined}
                       aria-label={`${dateKey}${accessibleStatus}`.trim()}
                       className="block min-w-0 text-left"
                     >
@@ -351,6 +363,7 @@ export default function CalendarPage() {
                       <button
                         type="button"
                         onClick={() => setEditingDate(selectedDateKey)}
+                        disabled={!todayKey}
                         aria-label={`${selectedDateKey} の${selectedIsFuture ? "予定" : "記録"}を編集`}
                         className="min-h-11 px-4 rounded-xl bg-primary text-sm font-black text-black hover:scale-[1.02] active:scale-[0.98] transition-all"
                       >
@@ -396,7 +409,7 @@ export default function CalendarPage() {
                             <div className="text-xs font-black text-primary mb-1">{historyPlan.plan_month}</div>
                             <div className="text-sm font-bold leading-tight">{displayPlanText(historyPlan.plan_name)}</div>
                           </div>
-                          {historyPlan.plan_month === formatPlanMonth(new Date()) && (
+                          {historyPlan.plan_month === todayMonth && (
                             <span className="text-[9px] font-black text-black bg-primary px-2 py-0.5 rounded-full">今月</span>
                           )}
                         </div>
@@ -457,7 +470,7 @@ export default function CalendarPage() {
             <motion.div 
               whileHover={{ scale: 1.02 }}
               whileTap={{ scale: 0.98 }}
-              onClick={() => setEditingDate(formatLocalDate(today))}
+              onClick={() => todayKey && setEditingDate(todayKey)}
               className="glass rounded-2xl p-6 bg-gradient-to-r from-green-500/10 to-transparent border-green-500/30 cursor-pointer flex justify-between items-center group"
             >
               <div>
@@ -471,7 +484,7 @@ export default function CalendarPage() {
           </div>
         </div>
       </main>
-      {editingDate && isFutureDateKey(editingDate) && (
+      {editingDate && todayKey && isFutureDateKey(editingDate, todayKey) && (
         <CalendarPlanEditor
           date={editingDate}
           onClose={() => setEditingDate(null)}
@@ -481,7 +494,7 @@ export default function CalendarPage() {
           }}
         />
       )}
-      {editingDate && !isFutureDateKey(editingDate) && (
+      {editingDate && todayKey && !isFutureDateKey(editingDate, todayKey) && (
         <CalendarWorkoutEditor
           date={editingDate}
           onClose={() => setEditingDate(null)}
@@ -520,6 +533,7 @@ export function CalendarWorkoutEditor({
   const fieldID = React.useId();
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 日付変更時は取得前に読み込み表示へ戻す。
     setLoading(true);
     setError("");
     apiFetch<CalendarWorkout>(`/api/workouts/by-date/${date}`)
@@ -774,6 +788,7 @@ export function CalendarPlanEditor({
   const fieldID = React.useId();
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 日付変更時は取得前に読み込み表示へ戻す。
     setLoading(true);
     setError("");
     apiFetch<CalendarPlan>(`/api/workout-plans/${date}`)
