@@ -128,6 +128,7 @@ function LoginScreen({ onLogin }: { onLogin: (user: AuthUser) => void }) {
               className="w-full bg-black/40 border border-white/10 rounded-2xl px-5 py-4 focus:outline-none focus:border-primary/50 text-base"
               placeholder="例: 筋トレマン"
               autoComplete="username"
+              inputMode="text"
             />
           </div>
 
