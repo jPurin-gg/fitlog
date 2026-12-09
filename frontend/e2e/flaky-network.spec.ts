@@ -80,8 +80,12 @@ function collectSetKeys(page: Page) {
 
 test("応答しないAPIでも、起動・保存・終了が一定時間で再試行できる状態になる", async ({ page }) => {
   // それぞれ最初の1回だけ応答を保留し、サーバーが返事をしない状態を再現する。
-  const held = new Set(["/api/auth/me", "/api/workouts/42/sets", "/api/workouts/42/finish"]);
-  await mockAPI(page, (_route, request) => held.delete(new URL(request.url()).pathname));
+  const held = new Set(["/api/workouts/42/sets", "/api/workouts/42/finish"]);
+  let holdSession = true;
+  await mockAPI(page, (_route, request) => {
+    const path = new URL(request.url()).pathname;
+    return path === "/api/auth/me" ? holdSession : held.delete(path);
+  });
   const setKeys = collectSetKeys(page);
   await page.clock.install();
 
@@ -91,7 +95,8 @@ test("応答しないAPIでも、起動・保存・終了が一定時間で再�
   await sessionRequest;
   await page.clock.fastForward(pastStandardTimeoutMs);
   await expect(page.getByText("ログイン状態を確認できませんでした")).toBeVisible();
-  await expect(page.getByText(/サーバーからの応答がありませんでした/)).toBeVisible();
+  await expect(page.getByRole("main").getByText(/サーバーからの応答がありませんでした/)).toBeVisible();
+  holdSession = false;
   await page.getByRole("button", { name: "ログイン状態を再確認" }).click();
 
   await page.getByRole("button", { name: /ワークアウトを開始/ }).click();
@@ -102,7 +107,7 @@ test("応答しないAPIでも、起動・保存・終了が一定時間で再�
   await page.getByRole("button", { name: "セットを保存" }).click();
   await setRequest;
   await page.clock.fastForward(pastStandardTimeoutMs);
-  await expect(page.getByText("セットを保存できませんでした")).toBeVisible();
+  await expect(page.getByText("セットを保存できませんでした", { exact: true })).toBeVisible();
   await expect(page.getByText(/自動で再送します/)).toBeVisible();
   await expect(page.getByText(/セットは保存済みです/)).toBeVisible({ timeout: 15_000 });
   expect(setKeys).toHaveLength(2);
@@ -115,8 +120,9 @@ test("応答しないAPIでも、起動・保存・終了が一定時間で再�
   await page.getByRole("button", { name: "終了", exact: true }).click();
   await finishRequest;
   await page.clock.fastForward(pastStandardTimeoutMs);
-  await expect(page.getByText("ワークアウトを終了できませんでした")).toBeVisible();
-  await expect(page.getByText(/サーバーからの応答がありませんでした/)).toBeVisible();
+  await expect(page.getByText("ワークアウトを終了できませんでした", { exact: true })).toBeVisible();
+  await expect(page.getByRole("main").getByText(/サーバーからの応答がありませんでした/)).toBeVisible();
+  page.once("dialog", dialog => dialog.accept());
   await page.getByRole("button", { name: "もう一度試す" }).click();
   await expect(page.getByRole("heading", { name: "今日のまとめ" })).toBeVisible();
   await expect(page.getByText("480", { exact: true })).toBeVisible();
@@ -140,7 +146,7 @@ test("オフラインから復帰すると、固定中のセットを同じ冪�
   await expect(page.getByText(/オフラインです。入力内容はこの画面に残ります/)).toBeVisible();
 
   await page.getByRole("button", { name: "セットを保存" }).click();
-  await expect(page.getByText("セットを保存できませんでした")).toBeVisible();
+  await expect(page.getByText("セットを保存できませんでした", { exact: true })).toBeVisible();
   await expect(page.getByText("オフラインです。回線が戻ると自動で再送します。")).toBeVisible();
   await expect(page.getByPlaceholder("80")).toBeDisabled();
   await expect(page.getByRole("button", { name: "終了", exact: true })).toBeDisabled();
