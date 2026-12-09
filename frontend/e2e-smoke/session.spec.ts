@@ -12,7 +12,7 @@ import {
   submitLogin,
 } from "./support";
 
-test("ログアウト後は誤ったパスワードを拒否し、正しいパスワードで同じユーザーに再ログインできる", async ({ page, context, request }) => {
+test("同名のアカウントをパスワードで区別してログインできる", async ({ page, context, request }) => {
   const user = await registerUser(page, "relogin");
   await dismissMonthlyPrompt(page);
 
@@ -33,11 +33,18 @@ test("ログアウト後は誤ったパスワードを拒否し、正しいパ�
   expect((await anonymous).status()).toBe(401);
   await expect(loginHeading(page)).toBeVisible();
 
-  const rejected = await submitLogin(page, user.nickname, "wrong-password");
-  expect(rejected.status()).toBe(401);
-  await expect(page.getByText("ニックネームまたはパスワードが違います。")).toBeVisible();
+  const alternate = await submitLogin(page, user.nickname, "alternate-test-password");
+  expect(alternate.status()).toBe(201);
+  const alternateUser = await alternate.json();
+  expect(alternateUser).toMatchObject({ nickname: user.nickname, created: true });
+  expect(alternateUser.id).not.toBe(user.id);
+  await expect(greeting(page, user.nickname)).toBeVisible();
+  await dismissMonthlyPrompt(page);
+
+  const alternateLoggedOut = page.waitForResponse(apiResponse("DELETE", "/api/auth/session"));
+  await page.getByRole("button", { name: "ログアウト" }).click();
+  expect((await alternateLoggedOut).status()).toBe(204);
   await expect(loginHeading(page)).toBeVisible();
-  expect(await findSessionCookie(context)).toBeUndefined();
 
   const accepted = await submitLogin(page, user.nickname, user.password);
   expect(accepted.status(), "登録済みユーザーのログインは新規作成にならない").toBe(200);

@@ -143,8 +143,8 @@ func TestTokenSignerVerifyRejectsForgedAndMalformedTokens(t *testing.T) {
 	}
 }
 
-func TestLoginRegistersAndClaimsLegacyUser(t *testing.T) {
-	repository := &memoryRepository{users: map[string]StoredUser{}, nextID: 1}
+func TestLoginDistinguishesAccountsWithTheSameNickname(t *testing.T) {
+	repository := &memoryRepository{nextID: 1}
 	service := NewService(repository).WithPasswordHashIterations(1)
 
 	created, wasCreated, err := service.Login(context.Background(), " Mitsuki ", "password")
@@ -155,15 +155,40 @@ func TestLoginRegistersAndClaimsLegacyUser(t *testing.T) {
 	if err != nil || wasCreated || loggedIn.ID != created.ID {
 		t.Fatalf("second Login() = %#v, %v, %v", loggedIn, wasCreated, err)
 	}
-	_, _, err = service.Login(context.Background(), "Mitsuki", "wrong")
-	if appErr := apperr.As(err); appErr.Status != http.StatusUnauthorized || appErr.Code != apperr.CodeUnauthenticated {
-		t.Fatalf("Login(wrong password) error = %#v", appErr)
+	second, wasCreated, err := service.Login(context.Background(), "Mitsuki", "another-password")
+	if err != nil || !wasCreated || second.ID == created.ID {
+		t.Fatalf("Login(new combination) = %#v, %v, %v", second, wasCreated, err)
 	}
+	for password, want := range map[string]User{"password": created, "another-password": second} {
+		got, wasCreated, err := service.Login(context.Background(), "Mitsuki", password)
+		if err != nil || wasCreated || got != want {
+			t.Fatalf("Login(existing combination) = %#v, %v, %v; want %#v", got, wasCreated, err, want)
+		}
+	}
+}
 
-	repository.users["Legacy"] = StoredUser{User: User{ID: 99, Nickname: "Legacy"}}
-	legacy, wasCreated, err := service.Login(context.Background(), "Legacy", "claimed-password")
-	if err != nil || wasCreated || legacy.ID != 99 || repository.users["Legacy"].PasswordHash == "" {
-		t.Fatalf("legacy Login() = %#v, %v, %v", legacy, wasCreated, err)
+func TestLoginMatchesPasswordsBeforeClaimingFirstLegacyAccount(t *testing.T) {
+	hash, err := hashPassword("existing-password", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository := &memoryRepository{
+		users: []StoredUser{
+			{User: User{ID: 1, Nickname: "Legacy"}},
+			{User: User{ID: 2, Nickname: "Legacy"}, PasswordHash: hash},
+			{User: User{ID: 3, Nickname: "Legacy"}},
+		},
+		nextID: 4,
+	}
+	service := NewService(repository).WithPasswordHashIterations(1)
+
+	existing, created, err := service.Login(context.Background(), "Legacy", "existing-password")
+	if err != nil || created || existing.ID != 2 || repository.users[0].PasswordHash != "" {
+		t.Fatalf("Login(existing) = %#v, %v, %v; want existing account without claiming a legacy account", existing, created, err)
+	}
+	legacy, created, err := service.Login(context.Background(), "Legacy", "claimed-password")
+	if err != nil || created || legacy.ID != 1 || repository.users[0].PasswordHash == "" || repository.users[2].PasswordHash != "" {
+		t.Fatalf("Login(legacy) = %#v, %v, %v; want first unclaimed account", legacy, created, err)
 	}
 }
 
@@ -182,7 +207,7 @@ func TestLoginValidatesNicknameAndPassword(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			repository := &memoryRepository{users: map[string]StoredUser{}, nextID: 1}
+			repository := &memoryRepository{nextID: 1}
 			_, _, err := NewService(repository).Login(context.Background(), test.nickname, test.password)
 			appErr := apperr.As(err)
 			if appErr.Status != http.StatusBadRequest || appErr.Code != apperr.CodeValidation || appErr.Fields[test.field] == "" || len(repository.users) != 0 {
@@ -193,7 +218,7 @@ func TestLoginValidatesNicknameAndPassword(t *testing.T) {
 }
 
 func TestLoginCountsNicknameLengthInRunes(t *testing.T) {
-	repository := &memoryRepository{users: map[string]StoredUser{}, nextID: 1}
+	repository := &memoryRepository{nextID: 1}
 	nickname := strings.Repeat("あ", 80)
 	user, wasCreated, err := NewService(repository).WithPasswordHashIterations(1).Login(context.Background(), nickname, "password")
 	if err != nil || !wasCreated || user.Nickname != nickname {
@@ -201,20 +226,8 @@ func TestLoginCountsNicknameLengthInRunes(t *testing.T) {
 	}
 }
 
-func TestLoginReportsConflictWhenNicknameIsTakenDuringRegistration(t *testing.T) {
-	repository := &memoryRepository{
-		users:            map[string]StoredUser{"Mitsuki": {User: User{ID: 1, Nickname: "Mitsuki"}, PasswordHash: "taken"}},
-		nextID:           2,
-		notFoundOnLookup: "Mitsuki",
-	}
-	_, _, err := NewService(repository).WithPasswordHashIterations(1).Login(context.Background(), "Mitsuki", "password")
-	if appErr := apperr.As(err); appErr.Status != http.StatusConflict || appErr.Code != apperr.CodeConflict {
-		t.Fatalf("Login(raced nickname) error = %#v", appErr)
-	}
-}
-
 func TestMeReturnsUserOrUnauthenticated(t *testing.T) {
-	repository := &memoryRepository{users: map[string]StoredUser{"Mitsuki": {User: User{ID: 1, Nickname: "Mitsuki"}}}, nextID: 2}
+	repository := &memoryRepository{users: []StoredUser{{User: User{ID: 1, Nickname: "Mitsuki"}}}, nextID: 2}
 	service := NewService(repository)
 	user, err := service.Me(context.Background(), 1)
 	if err != nil || user != (User{ID: 1, Nickname: "Mitsuki"}) {
@@ -235,17 +248,22 @@ func signPayload(secret []byte, payload string) string {
 }
 
 type memoryRepository struct {
-	users            map[string]StoredUser
-	nextID           int
-	notFoundOnLookup string
+	users  []StoredUser
+	nextID int
 }
 
-func (r *memoryRepository) FindByNickname(_ context.Context, nickname string) (StoredUser, error) {
-	user, ok := r.users[nickname]
-	if !ok || nickname == r.notFoundOnLookup {
-		return StoredUser{}, ErrUserNotFound
+func (r *memoryRepository) WithNicknameLock(_ context.Context, _ string, login func(LoginAccounts) error) error {
+	return login(r)
+}
+
+func (r *memoryRepository) ListByNickname(_ context.Context, nickname string) ([]StoredUser, error) {
+	var users []StoredUser
+	for _, user := range r.users {
+		if user.Nickname == nickname {
+			users = append(users, user)
+		}
 	}
-	return user, nil
+	return users, nil
 }
 
 func (r *memoryRepository) FindByID(_ context.Context, userID int) (User, error) {
@@ -258,20 +276,16 @@ func (r *memoryRepository) FindByID(_ context.Context, userID int) (User, error)
 }
 
 func (r *memoryRepository) Create(_ context.Context, nickname, passwordHash string) (User, error) {
-	if _, exists := r.users[nickname]; exists {
-		return User{}, ErrNicknameTaken
-	}
 	user := User{ID: r.nextID, Nickname: nickname}
 	r.nextID++
-	r.users[nickname] = StoredUser{User: user, PasswordHash: passwordHash}
+	r.users = append(r.users, StoredUser{User: user, PasswordHash: passwordHash})
 	return user, nil
 }
 
 func (r *memoryRepository) SetPasswordHash(_ context.Context, userID int, passwordHash string) error {
-	for nickname, user := range r.users {
+	for index, user := range r.users {
 		if user.ID == userID {
-			user.PasswordHash = passwordHash
-			r.users[nickname] = user
+			r.users[index].PasswordHash = passwordHash
 			return nil
 		}
 	}

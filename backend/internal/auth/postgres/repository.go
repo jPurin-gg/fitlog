@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"errors"
 
-	"github.com/lib/pq"
-
 	"github.com/jPurin-gg/myfitlog-backend/internal/auth"
 )
 
@@ -16,18 +14,49 @@ type Repository struct {
 
 func New(db *sql.DB) *Repository { return &Repository{db: db} }
 
-func (r *Repository) FindByNickname(ctx context.Context, nickname string) (auth.StoredUser, error) {
-	var user auth.StoredUser
-	err := r.db.QueryRowContext(ctx, `
+func (r *Repository) WithNicknameLock(ctx context.Context, nickname string, login func(auth.LoginAccounts) error) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Keep concurrent login attempts from claiming the same legacy account
+	// or creating indistinguishable accounts with the same credentials.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('fitlog:login'), hashtext($1))`, nickname); err != nil {
+		return err
+	}
+	if err := login(loginAccounts{tx: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type loginAccounts struct {
+	tx *sql.Tx
+}
+
+func (a loginAccounts) ListByNickname(ctx context.Context, nickname string) ([]auth.StoredUser, error) {
+	rows, err := a.tx.QueryContext(ctx, `
 		SELECT id, username, COALESCE(password_hash, '')
 		FROM users
 		WHERE username = $1
-		LIMIT 1
-	`, nickname).Scan(&user.ID, &user.Nickname, &user.PasswordHash)
-	if errors.Is(err, sql.ErrNoRows) {
-		return auth.StoredUser{}, auth.ErrUserNotFound
+		ORDER BY id
+	`, nickname)
+	if err != nil {
+		return nil, err
 	}
-	return user, err
+	defer rows.Close()
+
+	var users []auth.StoredUser
+	for rows.Next() {
+		var user auth.StoredUser
+		if err := rows.Scan(&user.ID, &user.Nickname, &user.PasswordHash); err != nil {
+			return nil, err
+		}
+		users = append(users, user)
+	}
+	return users, rows.Err()
 }
 
 func (r *Repository) FindByID(ctx context.Context, userID int) (auth.User, error) {
@@ -39,22 +68,18 @@ func (r *Repository) FindByID(ctx context.Context, userID int) (auth.User, error
 	return user, err
 }
 
-func (r *Repository) Create(ctx context.Context, nickname, passwordHash string) (auth.User, error) {
+func (a loginAccounts) Create(ctx context.Context, nickname, passwordHash string) (auth.User, error) {
 	var user auth.User
-	err := r.db.QueryRowContext(ctx, `
+	err := a.tx.QueryRowContext(ctx, `
 		INSERT INTO users (username, password_hash)
 		VALUES ($1, $2)
 		RETURNING id, username
 	`, nickname, passwordHash).Scan(&user.ID, &user.Nickname)
-	var pqErr *pq.Error
-	if errors.As(err, &pqErr) && pqErr.Code == "23505" {
-		return auth.User{}, auth.ErrNicknameTaken
-	}
 	return user, err
 }
 
-func (r *Repository) SetPasswordHash(ctx context.Context, userID int, passwordHash string) error {
-	result, err := r.db.ExecContext(ctx, `UPDATE users SET password_hash = $1 WHERE id = $2`, passwordHash, userID)
+func (a loginAccounts) SetPasswordHash(ctx context.Context, userID int, passwordHash string) error {
+	result, err := a.tx.ExecContext(ctx, `UPDATE users SET password_hash = $1 WHERE id = $2`, passwordHash, userID)
 	if err != nil {
 		return err
 	}

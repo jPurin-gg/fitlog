@@ -19,10 +19,7 @@ import (
 
 const passwordHashIterations = 120000
 
-var (
-	ErrUserNotFound  = errors.New("user not found")
-	ErrNicknameTaken = errors.New("nickname already exists")
-)
+var ErrUserNotFound = errors.New("user not found")
 
 type User struct {
 	ID       int    `json:"id"`
@@ -34,11 +31,16 @@ type StoredUser struct {
 	PasswordHash string
 }
 
-type Repository interface {
-	FindByNickname(ctx context.Context, nickname string) (StoredUser, error)
-	FindByID(ctx context.Context, userID int) (User, error)
+type LoginAccounts interface {
+	// ListByNickname returns matching accounts in ascending user ID order.
+	ListByNickname(ctx context.Context, nickname string) ([]StoredUser, error)
 	Create(ctx context.Context, nickname, passwordHash string) (User, error)
 	SetPasswordHash(ctx context.Context, userID int, passwordHash string) error
+}
+
+type Repository interface {
+	WithNicknameLock(ctx context.Context, nickname string, login func(LoginAccounts) error) error
+	FindByID(ctx context.Context, userID int) (User, error)
 }
 
 type Service struct {
@@ -75,41 +77,53 @@ func (s *Service) Login(ctx context.Context, nickname, password string) (User, b
 		return User{}, false, apperr.Validation("ニックネームまたはパスワードが長すぎます。", fields)
 	}
 
-	stored, err := s.repository.FindByNickname(ctx, nickname)
-	switch {
-	case err == nil:
-		if stored.PasswordHash == "" {
-			hash, hashErr := hashPassword(password, s.hashIterations)
-			if hashErr != nil {
-				return User{}, false, apperr.Internal(hashErr)
-			}
-			if updateErr := s.repository.SetPasswordHash(ctx, stored.ID, hash); updateErr != nil {
-				return User{}, false, apperr.Internal(updateErr)
-			}
-			return stored.User, false, nil
-		}
-		valid, verifyErr := VerifyPassword(password, stored.PasswordHash)
-		if verifyErr != nil {
-			return User{}, false, apperr.Internal(verifyErr)
-		}
-		if !valid {
-			return User{}, false, apperr.Unauthenticated("ニックネームまたはパスワードが違います。")
-		}
-		return stored.User, false, nil
-	case !errors.Is(err, ErrUserNotFound):
+	var user User
+	var created bool
+	err := s.repository.WithNicknameLock(ctx, nickname, func(accounts LoginAccounts) error {
+		var err error
+		user, created, err = s.matchOrCreate(ctx, accounts, nickname, password)
+		return err
+	})
+	if err != nil {
 		return User{}, false, apperr.Internal(err)
 	}
+	return user, created, nil
+}
 
+func (s *Service) matchOrCreate(ctx context.Context, accounts LoginAccounts, nickname, password string) (User, bool, error) {
+	candidates, err := accounts.ListByNickname(ctx, nickname)
+	if err != nil {
+		return User{}, false, err
+	}
+	var legacy User
+	for _, candidate := range candidates {
+		if candidate.PasswordHash == "" {
+			if legacy.ID == 0 {
+				legacy = candidate.User
+			}
+			continue
+		}
+		matches, err := VerifyPassword(password, candidate.PasswordHash)
+		if err != nil {
+			return User{}, false, err
+		}
+		if matches {
+			return candidate.User, false, nil
+		}
+	}
 	hash, err := hashPassword(password, s.hashIterations)
 	if err != nil {
-		return User{}, false, apperr.Internal(err)
+		return User{}, false, err
 	}
-	user, err := s.repository.Create(ctx, nickname, hash)
-	if err != nil {
-		if errors.Is(err, ErrNicknameTaken) {
-			return User{}, false, apperr.Conflict("そのニックネームは直前に登録されました。もう一度ログインしてください。")
+	if legacy.ID != 0 {
+		if err := accounts.SetPasswordHash(ctx, legacy.ID, hash); err != nil {
+			return User{}, false, err
 		}
-		return User{}, false, apperr.Internal(err)
+		return legacy, false, nil
+	}
+	user, err := accounts.Create(ctx, nickname, hash)
+	if err != nil {
+		return User{}, false, err
 	}
 	return user, true, nil
 }
