@@ -217,6 +217,10 @@ func (r *monthlyRepository) Daily(_ context.Context, _ int, date time.Time) (pla
 	return session, nil
 }
 
+func (*monthlyRepository) ResumeDaily(context.Context, int, time.Time) (bool, error) {
+	return false, nil
+}
+
 func (r *monthlyRepository) CreateDailyIfMissing(_ context.Context, _ int, date time.Time, plan planning.WorkoutPlan) (bool, error) {
 	key := date.Format("2006-01-02")
 	if _, ok := r.daily[key]; ok {
