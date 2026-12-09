@@ -252,8 +252,8 @@ describe("WorkoutPage record-first flow", () => {
 
     await user.click(screen.getByRole("button", { name: "AIを待たず次セットへ" }));
     expect(await screen.findByText("セット 2 / 3")).toBeInTheDocument();
-    expect(screen.getByPlaceholderText("80")).toHaveValue(60);
-    expect(screen.getByPlaceholderText("10")).toHaveValue(8);
+    expect(screen.getByPlaceholderText("80")).toHaveValue("60");
+    expect(screen.getByPlaceholderText("10")).toHaveValue("8");
 
     await act(async () => {
       recommendation.resolve(HttpResponse.json({
@@ -287,10 +287,10 @@ describe("WorkoutPage record-first flow", () => {
     await act(async () => { saved.resolve(HttpResponse.json({ id: 100 })); await saved.promise; });
     await screen.findByText(/セットは保存済みです/);
     expect(aiCalls).toBe(0);
-    expect(screen.getByPlaceholderText("80")).toHaveValue(60);
+    expect(screen.getByPlaceholderText("80")).toHaveValue("60");
     await user.click(screen.getByRole("button", { name: "同じ内容で次へ" }));
     expect(screen.getByText("セット 2 / 3")).toBeInTheDocument();
-    expect(screen.getByPlaceholderText("80")).toHaveValue(60);
+    expect(screen.getByPlaceholderText("80")).toHaveValue("60");
     await user.click(screen.getByRole("switch"));
     expect(requests).toBe(1);
     expect(aiCalls).toBe(0);
@@ -389,9 +389,9 @@ describe("WorkoutPage record-first flow", () => {
 
     await user.click(screen.getByRole("button", { name: "セットを保存" }));
     expect(await screen.findByText("セットを保存できませんでした")).toBeInTheDocument();
-    expect(screen.getByPlaceholderText("80")).toHaveValue(60);
+    expect(screen.getByPlaceholderText("80")).toHaveValue("60");
     expect(screen.getByPlaceholderText("80")).toBeDisabled();
-    expect(screen.getByPlaceholderText("10")).toHaveValue(8);
+    expect(screen.getByPlaceholderText("10")).toHaveValue("8");
     expect(screen.getByPlaceholderText("10")).toBeDisabled();
     expect(screen.getByRole("button", { name: "終了" })).toBeDisabled();
 
@@ -688,7 +688,7 @@ describe("WorkoutPage 通信が不安定なとき", () => {
     expect(await screen.findByText("セットを保存できませんでした")).toBeInTheDocument();
     expect(screen.getByText("サーバーからの応答がありませんでした。通信環境を確認して、もう一度お試しください。")).toBeInTheDocument();
     expect(screen.getByText(/秒後に自動で再送します/)).toBeInTheDocument();
-    expect(screen.getByPlaceholderText("80")).toHaveValue(60);
+    expect(screen.getByPlaceholderText("80")).toHaveValue("60");
     expect(screen.getByPlaceholderText("80")).toBeDisabled();
     expect(screen.getByRole("button", { name: "終了" })).toBeDisabled();
 
@@ -772,12 +772,13 @@ describe("WorkoutPage 通信が不安定なとき", () => {
     await startWorkout(user, false);
 
     await user.click(screen.getByRole("button", { name: "目標セット数を変更" }));
-    await user.click(screen.getByRole("button", { name: "＋" }));
+    await user.click(screen.getByRole("button", { name: "目標セット数を増やす" }));
 
+    await user.click(screen.getByRole("button", { name: "確定" }));
     const message = await screen.findByRole("alert");
-    expect(message).toHaveTextContent("目標セット数を保存できませんでした。今回は4セットのまま記録できますが、次回には引き継がれません。");
+    expect(message).toHaveTextContent("サーバーに接続できませんでした。");
     expect(message).not.toHaveTextContent(/Bad Gateway|</);
-    expect(screen.getByText("セット 1 / 4")).toBeInTheDocument();
+    expect(screen.getByText("セット 1 / 3")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "セットを保存" })).toBeEnabled();
   });
 });

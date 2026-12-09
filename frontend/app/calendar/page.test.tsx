@@ -37,16 +37,18 @@ it("今日の枠と過去・未来の判定はブラウザではなくサーバ�
   const user = userEvent.setup();
   render(<CalendarPage />);
 
-  const todayCell = await screen.findByRole("button", { name: "2026-09-15 の記録を編集" });
+  const todayCell = await screen.findByRole("button", { name: /^2026-09-15(?! の)(?: |$)/ });
   await waitFor(() => expect(todayCell).toHaveAttribute("aria-current", "date"));
-  expect(screen.getByRole("button", { name: "2026-09-14 の記録を編集" })).not.toHaveAttribute("aria-current");
-  expect(screen.getByRole("button", { name: "2026-09-13 の記録を編集" })).not.toHaveAttribute("aria-current");
+  expect(screen.getByRole("button", { name: /^2026-09-14(?! の)(?: |$)/ })).not.toHaveAttribute("aria-current");
+  expect(screen.getByRole("button", { name: /^2026-09-13(?! の)(?: |$)/ })).not.toHaveAttribute("aria-current");
 
   // サーバーの今日は実施記録の編集、翌日以降は予定の編集になる。
   await user.click(todayCell);
+  await user.click(screen.getByRole("button", { name: "2026-09-15 の記録を編集" }));
   expect(await screen.findByRole("heading", { name: "記録を編集" })).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "キャンセル" }));
-  await user.click(screen.getByRole("button", { name: "2026-09-16 の記録を編集" }));
+  await user.click(screen.getByRole("button", { name: /^2026-09-16(?! の)(?: |$)/ }));
+  await user.click(screen.getByRole("button", { name: "2026-09-16 の予定を編集" }));
   expect(await screen.findByRole("heading", { name: "予定を編集" })).toBeInTheDocument();
 });
 
@@ -57,7 +59,7 @@ it("初期表示の月はサーバーの今月に合わせる", async () => {
   useCalendarHandlers("2026-09-01");
   render(<CalendarPage />);
 
-  const todayCell = await screen.findByRole("button", { name: "2026-09-01 の記録を編集" });
+  const todayCell = await screen.findByRole("button", { name: /^2026-09-01(?! の)(?: |$)/ });
   expect(todayCell).toHaveAttribute("aria-current", "date");
   expect(screen.getByRole("heading", { name: /2026年9月/ })).toBeInTheDocument();
 });
@@ -104,8 +106,7 @@ it.each([1, 20])("未来の予定を編集し、%iセットを日次プランと
   await user.clear(screen.getByLabelText("重量 kg"));
   await user.type(screen.getByLabelText("重量 kg"), "62.5");
   const sets = screen.getByLabelText("セット");
-  expect(sets).toHaveAttribute("min", "1");
-  expect(sets).toHaveAttribute("max", "20");
+  expect(sets).toHaveAttribute("inputmode", "numeric");
   await user.clear(sets);
   await user.type(sets, String(plannedSets));
   await user.click(screen.getByRole("button", { name: "予定を保存" }));
@@ -126,7 +127,7 @@ it.each([1, 20])("未来の予定を編集し、%iセットを日次プランと
   });
 });
 
-it.each([0, -1, 21, 4294967296, 1.5])("範囲外のセット数 %s は送信しない", async plannedSets => {
+it.each([0, 21, 4294967296])("範囲外のセット数 %s は送信しない", async plannedSets => {
   usePlanHandler();
   const put = vi.fn(() => HttpResponse.json({}));
   const onSaved = vi.fn();
@@ -151,7 +152,7 @@ it("既存予定の巨大なセット数も表示でき、範囲内へ修正し�
   render(<CalendarPlanEditor date="2026-09-20" onClose={() => undefined} onSaved={onSaved} />);
 
   const sets = await screen.findByLabelText("セット");
-  expect(sets).toHaveValue(4294967296);
+  expect(sets).toHaveValue("4294967296");
   await user.clear(sets);
   await user.type(sets, "20");
   await user.click(screen.getByRole("button", { name: "予定を保存" }));

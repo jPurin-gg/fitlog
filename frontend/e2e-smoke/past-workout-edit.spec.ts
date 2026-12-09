@@ -8,6 +8,7 @@ async function openDayInPreviousMonth(page: Page, date: string) {
   await page.goto("/calendar");
   await expect(page.getByRole("heading", { level: 1, name: "カレンダー" })).toBeVisible();
   await page.getByRole("button", { name: "前の月" }).click();
+  await page.getByRole("button", { name: new RegExp(`^${date}(?: |$)`) }).click();
   const loaded = page.waitForResponse(apiResponse("GET", `/api/workouts/by-date/${date}`));
   await page.getByRole("button", { name: `${date} の記録を編集` }).click();
   const response = await loaded;
@@ -65,7 +66,7 @@ test("カレンダーから過去日の記録を作成・編集でき、再読�
   });
   const workoutID: number = createdBody.workout_id;
   expect(workoutID).toBeGreaterThan(0);
-  await expect(dayCell).toContainText(title);
+  await expect(page.getByRole("region", { name: "選択した日の内容" })).toContainText(title);
 
   // 保存済みの過去日を開き直して、重量を直し、1セットを削除する。
   const reopened = page.waitForResponse(apiResponse("GET", `/api/workouts/by-date/${date}`));
@@ -101,7 +102,7 @@ test("カレンダーから過去日の記録を作成・編集でき、再読�
   await expect(page.getByText(BENCH_PRESS.name, { exact: true })).toBeVisible();
 
   // 履歴の詳細にも編集後の集計が反映される。
-  await page.getByRole("link", { name: "詳細" }).click();
+  await page.getByRole("link", { name: "詳細", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/workouts/${workoutID}$`));
   await expect(page.getByRole("heading", { level: 1, name: title, exact: true })).toBeVisible();
   await expect(page.getByText("550", { exact: true })).toBeVisible();

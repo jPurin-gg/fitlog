@@ -92,7 +92,7 @@ test("新規登録から手動開始・セット保存・終了までを実API�
   // カレンダー: 今日が実施済みになり、日付の記録に保存したセットが並ぶ。
   await page.getByRole("link", { name: "カレンダー", exact: true }).click();
   const todayCell = page.getByRole("button", { name: `${today} の記録を編集` });
-  await expect(todayCell).toContainText("フリーワークアウト");
+  await expect(page.getByRole("region", { name: "選択した日の内容" })).toContainText("フリーワークアウト");
   await todayCell.click();
   await expect(page.getByRole("heading", { name: "記録を編集" })).toBeVisible();
   const weights = page.getByLabel("重量 kg");
