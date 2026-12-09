@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"strconv"
@@ -55,9 +56,11 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("invalid APP_TIMEZONE %q: %w", locationName, err)
 	}
 
-	secret := []byte(os.Getenv("SESSION_SECRET"))
-	if len(secret) < 32 {
-		return Config{}, fmt.Errorf("SESSION_SECRET must be at least 32 bytes")
+	// Each server start gets a private signing key; no environment setup is needed.
+	// Existing cookies expire when the server restarts.
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		return Config{}, fmt.Errorf("generate session signing key: %w", err)
 	}
 
 	cfg := Config{
